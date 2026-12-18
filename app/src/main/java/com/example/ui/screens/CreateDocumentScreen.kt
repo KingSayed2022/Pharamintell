@@ -27,6 +27,7 @@ import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.PictureAsPdf
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.WifiOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -38,6 +39,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -53,8 +55,11 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.example.data.model.AiProviderMode
 import com.example.data.model.DocumentDraftType
 import com.example.data.model.DraftedDocumentResult
+import com.example.data.model.OpenRouterConfigState
+import com.example.ui.components.ProviderModeSelector
 import com.example.ui.theme.SheetsEmerald
 import com.example.ui.theme.SheetsEmeraldContainer
 import com.example.ui.viewmodel.UiState
@@ -63,10 +68,16 @@ import com.example.ui.viewmodel.UiState
 fun CreateDocumentScreen(
     pendingTopic: String,
     draftState: UiState<DraftedDocumentResult>,
+    providerMode: AiProviderMode,
+    openRouterConfig: OpenRouterConfigState,
+    onSelectProviderMode: (AiProviderMode) -> Unit,
+    onOpenModelPicker: () -> Unit,
     onGenerateDocument: (DocumentDraftType, String) -> Unit,
+    onGenerateLastOffline: () -> Unit,
     onSharePdf: (DraftedDocumentResult) -> Unit,
     getDraftPdfBytes: (DraftedDocumentResult) -> ByteArray,
     onSaveFeedback: (String) -> Unit,
+    onViewErrorLog: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -109,6 +120,16 @@ fun CreateDocumentScreen(
             contentPadding = PaddingValues(16.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
+            item {
+                ProviderModeSelector(
+                    providerMode = providerMode,
+                    openRouterConfig = openRouterConfig,
+                    testTagPrefix = "doc",
+                    onSelectMode = onSelectProviderMode,
+                    onOpenModelPicker = onOpenModelPicker
+                )
+            }
+
             item {
                 Text(
                     text = "Choose an option:",
@@ -184,15 +205,31 @@ fun CreateDocumentScreen(
                             strokeWidth = 2.dp
                         )
                         Spacer(modifier = Modifier.width(10.dp))
-                        Text("Generating ${selectedType.label}...")
+                        Text(
+                            when (providerMode) {
+                                AiProviderMode.OFFLINE -> "Preparing Offline ${selectedType.label}..."
+                                AiProviderMode.OPENROUTER -> "Drafting via OpenRouter..."
+                                AiProviderMode.GEMINI -> "Generating ${selectedType.label}..."
+                            }
+                        )
                     } else {
                         Icon(
-                            imageVector = Icons.Filled.AutoAwesome,
+                            imageVector = if (providerMode == AiProviderMode.OFFLINE) {
+                                Icons.Filled.WifiOff
+                            } else {
+                                Icons.Filled.AutoAwesome
+                            },
                             contentDescription = null,
                             modifier = Modifier.size(18.dp)
                         )
                         Spacer(modifier = Modifier.width(8.dp))
-                        Text("Generate")
+                        Text(
+                            when (providerMode) {
+                                AiProviderMode.OFFLINE -> "Generate Offline Template"
+                                AiProviderMode.OPENROUTER -> "Generate (OpenRouter)"
+                                AiProviderMode.GEMINI -> "Generate"
+                            }
+                        )
                     }
                 }
             }
@@ -205,12 +242,36 @@ fun CreateDocumentScreen(
                             shape = RoundedCornerShape(14.dp),
                             modifier = Modifier.fillMaxWidth()
                         ) {
-                            Text(
-                                text = draftState.message,
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.error,
-                                modifier = Modifier.padding(14.dp)
-                            )
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    text = draftState.message,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.error
+                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.End,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    TextButton(
+                                        onClick = onGenerateLastOffline,
+                                        modifier = Modifier.testTag("doc_generate_offline_button")
+                                    ) {
+                                        Text("Offline Template")
+                                    }
+                                    TextButton(
+                                        onClick = onViewErrorLog,
+                                        modifier = Modifier.testTag("doc_view_error_log_button")
+                                    ) {
+                                        Text("Error Log")
+                                    }
+                                }
+                            }
                         }
                     }
                 }

@@ -21,9 +21,11 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.MenuBook
 import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.EditNote
 import androidx.compose.material.icons.filled.PictureAsPdf
 import androidx.compose.material.icons.filled.VerifiedUser
+import androidx.compose.material.icons.filled.WifiOff
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -46,8 +48,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.example.data.model.AiProviderMode
 import com.example.data.model.ComplianceQaMessage
+import com.example.data.model.OpenRouterConfigState
 import com.example.data.model.PdfDocumentEntity
+import com.example.ui.components.ProviderModeSelector
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -56,11 +61,18 @@ fun AskQuestionScreen(
     isLoading: Boolean,
     errorMessage: String?,
     selectedPdfs: List<PdfDocumentEntity>,
+    providerMode: AiProviderMode,
+    openRouterConfig: OpenRouterConfigState,
+    onSelectProviderMode: (AiProviderMode) -> Unit,
+    onOpenModelPicker: () -> Unit,
     onAskQuestion: (String) -> Unit,
+    onSearchLastOffline: () -> Unit,
     onManagePdfs: () -> Unit,
     onDraftDocumentFromAnswer: (String) -> Unit,
+    onViewErrorLog: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val offlineSearchMode = providerMode == AiProviderMode.OFFLINE
     var questionInput by remember { mutableStateOf("") }
     val listState = rememberLazyListState()
 
@@ -81,8 +93,20 @@ fun AskQuestionScreen(
                 .padding(horizontal = 16.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
+            ProviderModeSelector(
+                providerMode = providerMode,
+                openRouterConfig = openRouterConfig,
+                testTagPrefix = "qa",
+                onSelectMode = onSelectProviderMode,
+                onOpenModelPicker = onOpenModelPicker
+            )
+
             Surface(
-                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
+                color = if (offlineSearchMode) {
+                    MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.65f)
+                } else {
+                    MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
+                },
                 shape = RoundedCornerShape(14.dp),
                 modifier = Modifier.fillMaxWidth()
             ) {
@@ -101,17 +125,30 @@ fun AskQuestionScreen(
                         Icon(
                             imageVector = Icons.Filled.PictureAsPdf,
                             contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary,
+                            tint = if (offlineSearchMode) {
+                                MaterialTheme.colorScheme.secondary
+                            } else {
+                                MaterialTheme.colorScheme.primary
+                            },
                             modifier = Modifier.size(18.dp)
                         )
                         Text(
-                            text = if (selectedPdfs.isEmpty()) {
-                                "Grounding: FDA 483s + cGMP Guidelines (0 PDFs attached)"
-                            } else {
-                                "Grounding: ${selectedPdfs.size} PDF${if (selectedPdfs.size > 1) "s" else ""} (Smart Index) + FDA 483s"
+                            text = when {
+                                offlineSearchMode && selectedPdfs.isEmpty() ->
+                                    "Offline Search: Local FDA 483s (0 PDFs attached, No Internet)"
+                                offlineSearchMode ->
+                                    "Offline Search: ${selectedPdfs.size} PDF${if (selectedPdfs.size > 1) "s" else ""} + FDA 483s (No Internet)"
+                                selectedPdfs.isEmpty() ->
+                                    "Grounding: FDA 483s + cGMP Guidelines (0 PDFs attached)"
+                                else ->
+                                    "Grounding: ${selectedPdfs.size} PDF${if (selectedPdfs.size > 1) "s" else ""} (Smart Index) + FDA 483s"
                             },
                             style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onPrimaryContainer
+                            color = if (offlineSearchMode) {
+                                MaterialTheme.colorScheme.onSecondaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.onPrimaryContainer
+                            }
                         )
                     }
                     TextButton(
@@ -181,7 +218,11 @@ fun AskQuestionScreen(
                             ) {
                                 CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
                                 Text(
-                                    text = "Searching PDFs & regulatory citations...",
+                                    text = when (providerMode) {
+                                        AiProviderMode.OFFLINE -> "Searching local PDFs & 483 records..."
+                                        AiProviderMode.OPENROUTER -> "Querying OpenRouter free model..."
+                                        AiProviderMode.GEMINI -> "Searching PDFs & regulatory citations..."
+                                    },
                                     style = MaterialTheme.typography.bodyMedium
                                 )
                             }
@@ -196,12 +237,37 @@ fun AskQuestionScreen(
                     shape = RoundedCornerShape(12.dp),
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Text(
-                        text = errorMessage,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.error,
-                        modifier = Modifier.padding(10.dp)
-                    )
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Text(
+                            text = errorMessage,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.End,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            TextButton(
+                                onClick = onSearchLastOffline,
+                                enabled = !isLoading,
+                                modifier = Modifier.testTag("qa_search_offline_button")
+                            ) {
+                                Text("Search Offline")
+                            }
+                            TextButton(
+                                onClick = onViewErrorLog,
+                                modifier = Modifier.testTag("qa_view_error_log_button")
+                            ) {
+                                Text("Error Log")
+                            }
+                        }
+                    }
                 }
             }
 
@@ -284,20 +350,37 @@ private fun StructuredAnswerCard(
             modifier = Modifier.padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
+            val isOfflineResult = message.source.startsWith("Offline", ignoreCase = true)
+            val isOpenRouterResult = message.source.startsWith("OpenRouter", ignoreCase = true)
+            val badgeTint = when {
+                isOfflineResult -> MaterialTheme.colorScheme.secondary
+                isOpenRouterResult -> MaterialTheme.colorScheme.tertiary
+                else -> MaterialTheme.colorScheme.primary
+            }
+            val badgeIcon = when {
+                isOfflineResult -> Icons.Filled.WifiOff
+                isOpenRouterResult -> Icons.Filled.AutoAwesome
+                else -> Icons.Filled.VerifiedUser
+            }
+            val badgeLabel = when {
+                isOfflineResult -> "Offline Search Result"
+                isOpenRouterResult -> "OpenRouter Free Answer"
+                else -> "GMPilot Answer"
+            }
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Icon(
-                    imageVector = Icons.Filled.VerifiedUser,
+                    imageVector = badgeIcon,
                     contentDescription = null,
-                    tint = MaterialTheme.colorScheme.primary,
+                    tint = badgeTint,
                     modifier = Modifier.size(18.dp)
                 )
                 Text(
-                    text = "GMPilot Answer",
+                    text = badgeLabel,
                     style = MaterialTheme.typography.labelLarge,
-                    color = MaterialTheme.colorScheme.primary
+                    color = badgeTint
                 )
             }
 

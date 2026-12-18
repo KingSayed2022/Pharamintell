@@ -16,6 +16,7 @@ private const val DEBUG_SECRET_KEY = "com.google.firebase.appcheck.debug.DEBUG_S
 private const val RECAPTCHA_SITE_KEY_RES = "recaptcha_site_key"
 
 fun configureAppCheck(context: Context, intent: Intent?) {
+    AppErrorLogger.init(context)
     try {
         if (FirebaseApp.getApps(context).isEmpty()) {
             FirebaseApp.initializeApp(context)
@@ -44,14 +45,14 @@ fun configureAppCheck(context: Context, intent: Intent?) {
                     FirebaseAppCheck.getInstance().installAppCheckProviderFactory(
                         DebugAppCheckProviderFactory.getInstance()
                     )
-                    Log.w(TAG, "Fallback DebugAppCheckProviderFactory installed without intent token.")
+                    AppErrorLogger.log(TAG, "Fallback DebugAppCheckProviderFactory installed without intent token.")
                 }
             }
         } else {
             installRecaptchaAppCheck(context)
         }
     } catch (e: Exception) {
-        Log.e(TAG, "Failed to initialize Firebase App Check", e)
+        AppErrorLogger.log(TAG, "Failed to initialize Firebase App Check", e)
     }
 }
 
@@ -62,12 +63,12 @@ private fun installRecaptchaAppCheck(context: Context): Boolean {
         context.packageName
     )
     if (resId == 0) {
-        Log.e(TAG, "recaptcha_site_key string resource not found in package.")
+        AppErrorLogger.log(TAG, "recaptcha_site_key string resource not found in package.")
         return false
     }
     val siteKey = context.getString(resId)
     if (siteKey.isBlank()) {
-        Log.e(TAG, "recaptcha_site_key resource string is blank.")
+        AppErrorLogger.log(TAG, "recaptcha_site_key resource string is blank.")
         return false
     }
     FirebaseAppCheck.getInstance().installAppCheckProviderFactory(

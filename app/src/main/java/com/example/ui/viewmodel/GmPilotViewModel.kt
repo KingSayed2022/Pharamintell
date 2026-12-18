@@ -4,18 +4,25 @@ import android.net.Uri
 import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.core.AppErrorLogger
+import com.example.core.ErrorLogEntry
 import com.example.data.local.DocumentExporter
+import com.example.data.local.OpenRouterPreferences
 import com.example.data.local.PdfGroundingContext
 import com.example.data.local.PdfStorageManager
+import com.example.data.model.AiProviderMode
 import com.example.data.model.ComplianceHistoryEntity
+import com.example.data.model.ComplianceQaMessage
 import com.example.data.model.DocumentDraftType
 import com.example.data.model.DraftedDocumentResult
 import com.example.data.model.Fda483RecordEntity
+import com.example.data.model.OpenRouterConfigState
 import com.example.data.model.PdfDocumentEntity
-import com.example.data.model.ComplianceQaMessage
 import com.example.data.model.SituationAnalysisResult
 import com.example.data.repository.AiComplianceService
 import com.example.data.repository.ComplianceRepository
+import com.example.data.repository.OfflineComplianceEngine
+import com.example.data.repository.OpenRouterService
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -40,7 +47,9 @@ class GmPilotViewModel(
     private val repository: ComplianceRepository,
     private val pdfStorage: PdfStorageManager,
     private val exporter: DocumentExporter,
-    private val aiService: AiComplianceService
+    private val aiService: AiComplianceService,
+    private val openRouterPrefs: OpenRouterPreferences,
+    private val openRouterService: OpenRouterService = OpenRouterService()
 ) : ViewModel() {
 
     val pdfDocuments: StateFlow<List<PdfDocumentEntity>> = repository.pdfDocuments
@@ -51,6 +60,8 @@ class GmPilotViewModel(
 
     val complianceHistory: StateFlow<List<ComplianceHistoryEntity>> = repository.complianceHistory
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), emptyList())
+
+    val errorLogs: StateFlow<List<ErrorLogEntry>> = AppErrorLogger.entries
 
     private val _qaMessages = MutableStateFlow(
         listOf(
@@ -93,6 +104,16 @@ class GmPilotViewModel(
     private val _pendingDocumentTopic = MutableStateFlow("")
     val pendingDocumentTopic: StateFlow<String> = _pendingDocumentTopic.asStateFlow()
 
+    private val _providerMode = MutableStateFlow(openRouterPrefs.loadProviderMode())
+    val providerMode: StateFlow<AiProviderMode> = _providerMode.asStateFlow()
+
+    private val _openRouterConfig = MutableStateFlow(openRouterPrefs.buildConfigState())
+    val openRouterConfig: StateFlow<OpenRouterConfigState> = _openRouterConfig.asStateFlow()
+
+    private var lastQuestionText: String = ""
+    private var lastSituationText: String = ""
+    private var lastDraftRequest: Pair<DocumentDraftType, String>? = null
+
     init {
         viewModelScope.launch {
             repository.ensureSeeded483Data()
@@ -103,14 +124,111 @@ class GmPilotViewModel(
         _statusMessage.value = null
     }
 
+    fun clearErrorLogs() {
+        AppErrorLogger.clear()
+        _statusMessage.value = "Error log cleared."
+    }
+
     fun prepareDocumentTopic(topic: String) {
         _pendingDocumentTopic.value = topic
         _draftState.value = UiState.Idle
     }
 
-    fun askQuestion(question: String) {
+    fun setProviderMode(mode: AiProviderMode) {
+        _providerMode.value = mode
+        openRouterPrefs.saveProviderMode(mode)
+        _statusMessage.value = when (mode) {
+            AiProviderMode.GEMINI -> "Gemini Mode ON — Firebase AI Logic grounded on local PDFs."
+            AiProviderMode.OPENROUTER -> if (openRouterPrefs.getEffectiveApiKey().isNotEmpty()) {
+                "OpenRouter Mode ON — ${_openRouterConfig.value.selectedModelDisplayName}."
+            } else {
+                "OpenRouter selected — add your API key in Settings to start."
+            }
+            AiProviderMode.OFFLINE -> "Offline Search Mode ON — instant local PDF & 483 lookup."
+        }
+    }
+
+    fun saveOpenRouterApiKey(apiKey: String) {
+        val cleaned = apiKey.trim()
+        if (cleaned.isEmpty()) {
+            _statusMessage.value = "Paste a valid OpenRouter API key first."
+            return
+        }
+        openRouterPrefs.saveUserApiKey(cleaned)
+        val updated = openRouterPrefs.buildConfigState(lastModelUsed = _openRouterConfig.value.lastModelUsed)
+        _openRouterConfig.value = updated
+        _statusMessage.value = if (updated.hasUserKey) {
+            "OpenRouter API key encrypted & saved on this phone."
+        } else {
+            "Could not securely store API key on this device."
+        }
+    }
+
+    fun clearOpenRouterApiKey() {
+        openRouterPrefs.clearUserApiKey()
+        _openRouterConfig.value = openRouterPrefs.buildConfigState()
+        _statusMessage.value = "Removed saved OpenRouter API key."
+    }
+
+    fun selectOpenRouterModel(modelId: String) {
+        openRouterPrefs.saveSelectedModelId(modelId)
+        val updated = openRouterPrefs.buildConfigState(lastModelUsed = _openRouterConfig.value.lastModelUsed)
+        _openRouterConfig.value = updated
+        _statusMessage.value = "Active free model: ${updated.selectedModelDisplayName}"
+    }
+
+    fun setOpenRouterAutoSwitch(enabled: Boolean) {
+        openRouterPrefs.saveAutoSwitch(enabled)
+        _openRouterConfig.value = openRouterPrefs.buildConfigState(lastModelUsed = _openRouterConfig.value.lastModelUsed)
+    }
+
+    fun refreshOpenRouterFreeModels() {
+        if (_openRouterConfig.value.isRefreshingModels) return
+        viewModelScope.launch {
+            _openRouterConfig.value = _openRouterConfig.value.copy(isRefreshingModels = true)
+            try {
+                val models = openRouterService.fetchFreeModels(openRouterPrefs.getEffectiveApiKey())
+                val stamp = SimpleDateFormat("dd MMM hh:mm a", Locale.getDefault()).format(Date())
+                val label = "Updated $stamp (${models.size} free models)"
+                openRouterPrefs.saveCachedModels(models, label)
+                _openRouterConfig.value = openRouterPrefs.buildConfigState(
+                    isRefreshingModels = false,
+                    lastModelUsed = _openRouterConfig.value.lastModelUsed
+                )
+                _statusMessage.value = "Loaded ${models.size} active free OpenRouter models."
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                AppErrorLogger.log("OpenRouterModels", "Failed to refresh free models", e)
+                _openRouterConfig.value = _openRouterConfig.value.copy(isRefreshingModels = false)
+                _statusMessage.value = AppErrorLogger.formatUserError(e, "Could not refresh free models.")
+            }
+        }
+    }
+
+    fun retryLastQuestionOffline() {
+        val q = lastQuestionText.trim()
+        if (q.isNotEmpty()) {
+            askQuestion(q, forceOffline = true)
+        }
+    }
+
+    fun retryLastSituationOffline() {
+        val s = lastSituationText.trim()
+        if (s.isNotEmpty()) {
+            analyzeSituation(s, forceOffline = true)
+        }
+    }
+
+    fun retryLastDocumentOffline() {
+        val req = lastDraftRequest ?: return
+        generateDocument(req.first, req.second, forceOffline = true)
+    }
+
+    fun askQuestion(question: String, forceOffline: Boolean = false) {
         val clean = question.trim()
         if (clean.isEmpty() || _isQaLoading.value) return
+        lastQuestionText = clean
 
         val userMsg = ComplianceQaMessage(
             id = UUID.randomUUID().toString(),
@@ -122,18 +240,42 @@ class GmPilotViewModel(
         _qaError.value = null
         _isQaLoading.value = true
 
+        val mode = if (forceOffline) AiProviderMode.OFFLINE else _providerMode.value
+
         viewModelScope.launch {
             try {
                 val pdfGrounding = loadSmartPdfGrounding(clean)
                 val all483s = repository.getAll483Once()
                 val matching483s = rank483Matches(clean, all483s)
 
-                val structured = aiService.answerComplianceQuestion(
-                    question = clean,
-                    history = historySnapshot,
-                    pdfGrounding = pdfGrounding,
-                    relevant483s = matching483s
-                )
+                val structured = when (mode) {
+                    AiProviderMode.OFFLINE -> OfflineComplianceEngine.searchQuestionOffline(
+                        question = clean,
+                        pdfGrounding = pdfGrounding,
+                        matched483s = matching483s
+                    )
+                    AiProviderMode.OPENROUTER -> {
+                        val cfg = _openRouterConfig.value
+                        val outcome = openRouterService.answerComplianceQuestion(
+                            apiKey = openRouterPrefs.getEffectiveApiKey(),
+                            preferredModelId = cfg.selectedModelId,
+                            autoSwitch = cfg.autoSwitchFreeModels,
+                            cachedModels = cfg.availableFreeModels,
+                            question = clean,
+                            history = historySnapshot,
+                            pdfGrounding = pdfGrounding,
+                            relevant483s = matching483s
+                        )
+                        _openRouterConfig.value = cfg.copy(lastModelUsed = outcome.modelUsed)
+                        outcome.data
+                    }
+                    AiProviderMode.GEMINI -> aiService.answerComplianceQuestion(
+                        question = clean,
+                        history = historySnapshot,
+                        pdfGrounding = pdfGrounding,
+                        relevant483s = matching483s
+                    )
+                }
 
                 val aiMsg = ComplianceQaMessage(
                     id = UUID.randomUUID().toString(),
@@ -146,7 +288,11 @@ class GmPilotViewModel(
                 _qaMessages.value = _qaMessages.value + aiMsg
 
                 repository.saveHistoryEntry(
-                    entryType = "QA",
+                    entryType = when (mode) {
+                        AiProviderMode.OFFLINE -> "QA_OFFLINE"
+                        AiProviderMode.OPENROUTER -> "QA_OPENROUTER"
+                        AiProviderMode.GEMINI -> "QA"
+                    },
                     questionOrTopic = clean,
                     answerBody = structured.answer,
                     referenceText = structured.reference,
@@ -154,22 +300,24 @@ class GmPilotViewModel(
                     sourceText = structured.source
                 )
             } catch (e: TimeoutCancellationException) {
-                Log.e(TAG, "Ask question timed out", e)
-                _qaError.value = "Request timed out. Check connection or simplify PDF selection."
+                AppErrorLogger.log("AskQuestion", "Request timed out", e)
+                _qaError.value = "Request timed out. Tap Offline Search for instant local matches."
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                Log.e(TAG, "Ask question failed", e)
-                _qaError.value = e.localizedMessage ?: "Failed to answer compliance question."
+                AppErrorLogger.log("AskQuestion", "Ask question failed", e)
+                _qaError.value = AppErrorLogger.formatUserError(e, "Failed to answer compliance question.")
             } finally {
                 _isQaLoading.value = false
             }
         }
     }
 
-    fun analyzeSituation(situation: String) {
+    fun analyzeSituation(situation: String, forceOffline: Boolean = false) {
         val clean = situation.trim()
         if (clean.isEmpty()) return
+        lastSituationText = clean
+        val mode = if (forceOffline) AiProviderMode.OFFLINE else _providerMode.value
 
         viewModelScope.launch {
             _situationState.value = UiState.Loading
@@ -178,15 +326,40 @@ class GmPilotViewModel(
                 val matched483s = rank483Matches(clean, all483s)
                 val pdfGrounding = loadSmartPdfGrounding(clean)
 
-                val analysis = aiService.analyzeObservedSituation(
-                    situation = clean,
-                    relevant483s = matched483s,
-                    pdfGrounding = pdfGrounding
-                )
+                val analysis = when (mode) {
+                    AiProviderMode.OFFLINE -> OfflineComplianceEngine.analyzeSituationOffline(
+                        situation = clean,
+                        matched483s = matched483s,
+                        pdfGrounding = pdfGrounding
+                    )
+                    AiProviderMode.OPENROUTER -> {
+                        val cfg = _openRouterConfig.value
+                        val outcome = openRouterService.analyzeObservedSituation(
+                            apiKey = openRouterPrefs.getEffectiveApiKey(),
+                            preferredModelId = cfg.selectedModelId,
+                            autoSwitch = cfg.autoSwitchFreeModels,
+                            cachedModels = cfg.availableFreeModels,
+                            situation = clean,
+                            relevant483s = matched483s,
+                            pdfGrounding = pdfGrounding
+                        )
+                        _openRouterConfig.value = cfg.copy(lastModelUsed = outcome.modelUsed)
+                        outcome.data
+                    }
+                    AiProviderMode.GEMINI -> aiService.analyzeObservedSituation(
+                        situation = clean,
+                        relevant483s = matched483s,
+                        pdfGrounding = pdfGrounding
+                    )
+                }
                 _situationState.value = UiState.Success(analysis)
 
                 repository.saveHistoryEntry(
-                    entryType = "SITUATION",
+                    entryType = when (mode) {
+                        AiProviderMode.OFFLINE -> "SIT_OFFLINE"
+                        AiProviderMode.OPENROUTER -> "SIT_OPENROUTER"
+                        AiProviderMode.GEMINI -> "SITUATION"
+                    },
                     questionOrTopic = clean,
                     answerBody = analysis.rootCauseAndImpact,
                     referenceText = analysis.primaryReference,
@@ -194,45 +367,79 @@ class GmPilotViewModel(
                     sourceText = analysis.similarCases.joinToString(", ") { it.citationLabel }
                 )
             } catch (e: TimeoutCancellationException) {
-                Log.e(TAG, "Situation analysis timed out", e)
-                _situationState.value = UiState.Error("Analysis timed out. Please try again.")
+                AppErrorLogger.log("SituationObserved", "Situation analysis timed out", e)
+                _situationState.value = UiState.Error("Analysis timed out. Tap Offline Search for instant 483 & PDF matches.")
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                Log.e(TAG, "Situation analysis failed", e)
-                _situationState.value = UiState.Error(e.localizedMessage ?: "Failed to analyze situation.")
+                AppErrorLogger.log("SituationObserved", "Situation analysis failed", e)
+                _situationState.value = UiState.Error(
+                    AppErrorLogger.formatUserError(e, "Failed to analyze situation.")
+                )
             }
         }
     }
 
-    fun generateDocument(docType: DocumentDraftType, topicOrContext: String) {
+    fun generateDocument(docType: DocumentDraftType, topicOrContext: String, forceOffline: Boolean = false) {
         val clean = topicOrContext.trim()
         if (clean.isEmpty()) {
             _statusMessage.value = "Enter a topic or compliance answer to generate a document."
             return
         }
+        lastDraftRequest = docType to clean
+        val mode = if (forceOffline || docType == DocumentDraftType.ANSWER_PDF) {
+            AiProviderMode.OFFLINE
+        } else {
+            _providerMode.value
+        }
 
         viewModelScope.launch {
             _draftState.value = UiState.Loading
             try {
-                val draft = aiService.draftComplianceDocument(docType, clean)
+                val draft = when (mode) {
+                    AiProviderMode.OFFLINE -> OfflineComplianceEngine.draftTemplateOffline(docType, clean)
+                    AiProviderMode.OPENROUTER -> {
+                        val cfg = _openRouterConfig.value
+                        val outcome = openRouterService.draftComplianceDocument(
+                            apiKey = openRouterPrefs.getEffectiveApiKey(),
+                            preferredModelId = cfg.selectedModelId,
+                            autoSwitch = cfg.autoSwitchFreeModels,
+                            cachedModels = cfg.availableFreeModels,
+                            docType = docType,
+                            topicOrContext = clean
+                        )
+                        _openRouterConfig.value = cfg.copy(lastModelUsed = outcome.modelUsed)
+                        outcome.data
+                    }
+                    AiProviderMode.GEMINI -> aiService.draftComplianceDocument(docType, clean)
+                }
                 _draftState.value = UiState.Success(draft)
                 repository.saveHistoryEntry(
-                    entryType = "DOCUMENT",
+                    entryType = when (mode) {
+                        AiProviderMode.OFFLINE -> "DOC_OFFLINE"
+                        AiProviderMode.OPENROUTER -> "DOC_OPENROUTER"
+                        AiProviderMode.GEMINI -> "DOCUMENT"
+                    },
                     questionOrTopic = draft.title,
                     answerBody = draft.rawText,
                     referenceText = draft.docNumber,
                     exampleText = docType.label,
-                    sourceText = "GMPilot Document Studio"
+                    sourceText = when (mode) {
+                        AiProviderMode.OFFLINE -> "GMPilot Offline Template"
+                        AiProviderMode.OPENROUTER -> "OpenRouter (${_openRouterConfig.value.lastModelUsed ?: "free"})"
+                        AiProviderMode.GEMINI -> "GMPilot Document Studio"
+                    }
                 )
             } catch (e: TimeoutCancellationException) {
-                Log.e(TAG, "Document drafting timed out", e)
-                _draftState.value = UiState.Error("Document generation timed out. Please try again.")
+                AppErrorLogger.log("CreateDocument", "Document drafting timed out", e)
+                _draftState.value = UiState.Error("Document generation timed out. Tap Offline Template instead.")
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                Log.e(TAG, "Document drafting failed", e)
-                _draftState.value = UiState.Error(e.localizedMessage ?: "Failed to generate document.")
+                AppErrorLogger.log("CreateDocument", "Document drafting failed", e)
+                _draftState.value = UiState.Error(
+                    AppErrorLogger.formatUserError(e, "Failed to generate document.")
+                )
             }
         }
     }
@@ -380,7 +587,8 @@ class GmPilotViewModel(
                     _statusMessage.value = "Synced $count FDA 483 records with your Google account."
                 },
                 onFailure = { error ->
-                    _statusMessage.value = error.localizedMessage ?: "Cloud sync unavailable."
+                    AppErrorLogger.log("CloudSync", "Cloud sync failed", error)
+                    _statusMessage.value = AppErrorLogger.formatUserError(error, "Cloud sync unavailable.")
                 }
             )
         }

@@ -19,10 +19,12 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.EditNote
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.WifiOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -36,6 +38,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.SuggestionChip
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -46,7 +49,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.example.data.model.AiProviderMode
+import com.example.data.model.OpenRouterConfigState
 import com.example.data.model.SituationAnalysisResult
+import com.example.ui.components.ProviderModeSelector
 import com.example.ui.theme.CautionAmber
 import com.example.ui.theme.CautionAmberContainer
 import com.example.ui.theme.DangerCrimson
@@ -59,10 +65,17 @@ import com.example.ui.viewmodel.UiState
 @Composable
 fun SituationObservedScreen(
     situationState: UiState<SituationAnalysisResult>,
+    providerMode: AiProviderMode,
+    openRouterConfig: OpenRouterConfigState,
+    onSelectProviderMode: (AiProviderMode) -> Unit,
+    onOpenModelPicker: () -> Unit,
     onSearchAndAnalyse: (String) -> Unit,
+    onAnalyseLastOffline: () -> Unit,
     onCreateDocumentFromAnalysis: (String) -> Unit,
+    onViewErrorLog: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val offlineSearchMode = providerMode == AiProviderMode.OFFLINE
     var situationInput by remember { mutableStateOf("") }
     var showFullDetails by remember { mutableStateOf(false) }
 
@@ -77,6 +90,16 @@ fun SituationObservedScreen(
             contentPadding = PaddingValues(16.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
+            item {
+                ProviderModeSelector(
+                    providerMode = providerMode,
+                    openRouterConfig = openRouterConfig,
+                    testTagPrefix = "situation",
+                    onSelectMode = onSelectProviderMode,
+                    onOpenModelPicker = onOpenModelPicker
+                )
+            }
+
             item {
                 Surface(
                     color = CautionAmberContainer,
@@ -94,7 +117,11 @@ fun SituationObservedScreen(
                             tint = CautionAmber
                         )
                         Text(
-                            text = "Enter the situation (e.g. Missing signature in BMR for API batch)",
+                            text = if (offlineSearchMode) {
+                                "Offline Search matches local FDA 483 records & indexed PDFs — zero internet needed."
+                            } else {
+                                "Enter the situation (e.g. Missing signature in BMR for API batch)"
+                            },
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurface
                         )
@@ -158,15 +185,31 @@ fun SituationObservedScreen(
                                     strokeWidth = 2.dp
                                 )
                                 Spacer(modifier = Modifier.width(10.dp))
-                                Text("Searching Precedents & Analysing...")
+                                Text(
+                                    when (providerMode) {
+                                        AiProviderMode.OFFLINE -> "Searching Local PDFs & 483s..."
+                                        AiProviderMode.OPENROUTER -> "Analysing via OpenRouter..."
+                                        AiProviderMode.GEMINI -> "Searching Precedents & Analysing..."
+                                    }
+                                )
                             } else {
                                 Icon(
-                                    imageVector = Icons.Filled.Search,
+                                    imageVector = when (providerMode) {
+                                        AiProviderMode.OFFLINE -> Icons.Filled.WifiOff
+                                        AiProviderMode.OPENROUTER -> Icons.Filled.AutoAwesome
+                                        AiProviderMode.GEMINI -> Icons.Filled.Search
+                                    },
                                     contentDescription = null,
                                     modifier = Modifier.size(18.dp)
                                 )
                                 Spacer(modifier = Modifier.width(8.dp))
-                                Text("Search & Analyse")
+                                Text(
+                                    when (providerMode) {
+                                        AiProviderMode.OFFLINE -> "Search Offline"
+                                        AiProviderMode.OPENROUTER -> "Analyse (OpenRouter)"
+                                        AiProviderMode.GEMINI -> "Search & Analyse"
+                                    }
+                                )
                             }
                         }
                     }
@@ -181,12 +224,36 @@ fun SituationObservedScreen(
                             shape = RoundedCornerShape(16.dp),
                             modifier = Modifier.fillMaxWidth()
                         ) {
-                            Text(
-                                text = situationState.message,
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.error,
-                                modifier = Modifier.padding(16.dp)
-                            )
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    text = situationState.message,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.error
+                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.End,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    TextButton(
+                                        onClick = onAnalyseLastOffline,
+                                        modifier = Modifier.testTag("situation_analyse_offline_button")
+                                    ) {
+                                        Text("Analyse Offline")
+                                    }
+                                    TextButton(
+                                        onClick = onViewErrorLog,
+                                        modifier = Modifier.testTag("situation_view_error_log_button")
+                                    ) {
+                                        Text("Error Log")
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -209,16 +276,33 @@ fun SituationObservedScreen(
                                 modifier = Modifier.padding(16.dp),
                                 verticalArrangement = Arrangement.spacedBy(12.dp)
                             ) {
+                                val isOfflineResult = result.rootCauseAndImpact.startsWith("[Offline", ignoreCase = true)
+                                val isOpenRouterResult = result.rootCauseAndImpact.startsWith("OpenRouter", ignoreCase = true)
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.SpaceBetween,
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Text(
-                                        text = "Similar Cases Found:",
-                                        style = MaterialTheme.typography.titleMedium,
-                                        color = MaterialTheme.colorScheme.onSurface
-                                    )
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = if (isOfflineResult) "Offline Matches Found:" else "Similar Cases Found:",
+                                            style = MaterialTheme.typography.titleMedium,
+                                            color = MaterialTheme.colorScheme.onSurface
+                                        )
+                                        if (isOfflineResult) {
+                                            Text(
+                                                text = "Offline PDF & 483 Search",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.secondary
+                                            )
+                                        } else if (isOpenRouterResult) {
+                                            Text(
+                                                text = "OpenRouter Free Model",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.tertiary
+                                            )
+                                        }
+                                    }
                                     Surface(color = badgeBg, shape = RoundedCornerShape(8.dp)) {
                                         Text(
                                             text = "${result.regulatoryRiskLevel} RISK",

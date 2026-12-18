@@ -49,11 +49,14 @@ import com.example.core.configureAppCheck
 import com.example.core.onGoogleSignInClicked
 import com.example.core.signOutUser
 import com.example.data.local.DocumentExporter
+import com.example.data.local.OpenRouterPreferences
 import com.example.data.local.PdfStorageManager
 import com.example.data.repository.AiComplianceService
 import com.example.data.repository.ComplianceRepository
 import com.example.ui.components.DeveloperBottomBanner
 import com.example.ui.components.DeveloperIntroScreen
+import com.example.ui.components.ErrorLogDialog
+import com.example.ui.components.OpenRouterModelPickerDialog
 import com.example.ui.screens.AskQuestionScreen
 import com.example.ui.screens.CreateDocumentScreen
 import com.example.ui.screens.Fda483SearchScreen
@@ -147,7 +150,8 @@ private fun GmPilotApp(auth: FirebaseAuth = Firebase.auth) {
                     repository = ComplianceRepository(app),
                     pdfStorage = PdfStorageManager(app),
                     exporter = DocumentExporter(app),
-                    aiService = AiComplianceService()
+                    aiService = AiComplianceService(),
+                    openRouterPrefs = OpenRouterPreferences(app)
                 )
             }
         }
@@ -166,9 +170,22 @@ private fun GmPilotApp(auth: FirebaseAuth = Firebase.auth) {
     val isImportingPdfs by viewModel.isImportingPdfs.collectAsStateWithLifecycle()
     val statusMessage by viewModel.statusMessage.collectAsStateWithLifecycle()
     val pendingDocumentTopic by viewModel.pendingDocumentTopic.collectAsStateWithLifecycle()
+    val errorLogs by viewModel.errorLogs.collectAsStateWithLifecycle()
+    val providerMode by viewModel.providerMode.collectAsStateWithLifecycle()
+    val openRouterConfig by viewModel.openRouterConfig.collectAsStateWithLifecycle()
 
     var currentRoute by rememberSaveable { mutableStateOf(GmPilotRoute.HOME) }
+    var showErrorLogDialog by rememberSaveable { mutableStateOf(false) }
+    var showModelPickerDialog by rememberSaveable { mutableStateOf(false) }
     val snackbarHostState = remember { SnackbarHostState() }
+
+    val openModelPickerOrSettings: () -> Unit = {
+        if (openRouterConfig.isConfigured) {
+            showModelPickerDialog = true
+        } else {
+            currentRoute = GmPilotRoute.SETTINGS
+        }
+    }
 
     LaunchedEffect(statusMessage) {
         val msg = statusMessage
@@ -290,21 +307,33 @@ private fun GmPilotApp(auth: FirebaseAuth = Firebase.auth) {
                     isLoading = isQaLoading,
                     errorMessage = qaError,
                     selectedPdfs = pdfDocuments.filter { it.selectedForAi },
-                    onAskQuestion = viewModel::askQuestion,
+                    providerMode = providerMode,
+                    openRouterConfig = openRouterConfig,
+                    onSelectProviderMode = viewModel::setProviderMode,
+                    onOpenModelPicker = openModelPickerOrSettings,
+                    onAskQuestion = { viewModel.askQuestion(it) },
+                    onSearchLastOffline = viewModel::retryLastQuestionOffline,
                     onManagePdfs = { currentRoute = GmPilotRoute.MY_PDFS },
                     onDraftDocumentFromAnswer = { answerContext ->
                         viewModel.prepareDocumentTopic(answerContext)
                         currentRoute = GmPilotRoute.CREATE_DOC
-                    }
+                    },
+                    onViewErrorLog = { showErrorLogDialog = true }
                 )
 
                 GmPilotRoute.SITUATION -> SituationObservedScreen(
                     situationState = situationState,
-                    onSearchAndAnalyse = viewModel::analyzeSituation,
+                    providerMode = providerMode,
+                    openRouterConfig = openRouterConfig,
+                    onSelectProviderMode = viewModel::setProviderMode,
+                    onOpenModelPicker = openModelPickerOrSettings,
+                    onSearchAndAnalyse = { viewModel.analyzeSituation(it) },
+                    onAnalyseLastOffline = viewModel::retryLastSituationOffline,
                     onCreateDocumentFromAnalysis = { analysisContext ->
                         viewModel.prepareDocumentTopic(analysisContext)
                         currentRoute = GmPilotRoute.CREATE_DOC
-                    }
+                    },
+                    onViewErrorLog = { showErrorLogDialog = true }
                 )
 
                 GmPilotRoute.FDA_483 -> Fda483SearchScreen(
@@ -329,12 +358,18 @@ private fun GmPilotApp(auth: FirebaseAuth = Firebase.auth) {
                 GmPilotRoute.CREATE_DOC -> CreateDocumentScreen(
                     pendingTopic = pendingDocumentTopic,
                     draftState = draftState,
-                    onGenerateDocument = viewModel::generateDocument,
+                    providerMode = providerMode,
+                    openRouterConfig = openRouterConfig,
+                    onSelectProviderMode = viewModel::setProviderMode,
+                    onOpenModelPicker = openModelPickerOrSettings,
+                    onGenerateDocument = { type, topic -> viewModel.generateDocument(type, topic) },
+                    onGenerateLastOffline = viewModel::retryLastDocumentOffline,
                     onSharePdf = viewModel::exportDraftAsPdfAndShare,
                     getDraftPdfBytes = viewModel::getDraftPdfBytes,
                     onSaveFeedback = { msg ->
                         scope.launch { snackbarHostState.showSnackbar(msg) }
-                    }
+                    },
+                    onViewErrorLog = { showErrorLogDialog = true }
                 )
 
                 GmPilotRoute.MY_PDFS -> MyPdfsScreen(
@@ -354,15 +389,50 @@ private fun GmPilotApp(auth: FirebaseAuth = Firebase.auth) {
                     historyCount = complianceHistory.size,
                     lastSyncedLabel = lastSyncedLabel,
                     isSyncing = isSyncing,
+                    errorLogCount = errorLogs.size,
+                    providerMode = providerMode,
+                    openRouterConfig = openRouterConfig,
+                    onSelectProviderMode = viewModel::setProviderMode,
+                    onSaveOpenRouterKey = viewModel::saveOpenRouterApiKey,
+                    onClearOpenRouterKey = viewModel::clearOpenRouterApiKey,
+                    onOpenModelPicker = { showModelPickerDialog = true },
+                    onRefreshOpenRouterModels = viewModel::refreshOpenRouterFreeModels,
+                    onToggleOpenRouterAutoSwitch = viewModel::setOpenRouterAutoSwitch,
                     onSignInClick = { launchGoogleSignIn(false) },
                     onSignOutClick = {
                         signOutUser(credentialManager, scope) {
                             currentUser = null
                         }
                     },
-                    onSyncNow = viewModel::syncWithCloud
+                    onSyncNow = viewModel::syncWithCloud,
+                    onOpenErrorLog = { showErrorLogDialog = true },
+                    onClearErrorLogs = viewModel::clearErrorLogs
                 )
             }
         }
+    }
+
+    if (showModelPickerDialog) {
+        OpenRouterModelPickerDialog(
+            models = openRouterConfig.availableFreeModels,
+            selectedModelId = openRouterConfig.selectedModelId,
+            isRefreshing = openRouterConfig.isRefreshingModels,
+            onSelectModel = viewModel::selectOpenRouterModel,
+            onRefreshModels = viewModel::refreshOpenRouterFreeModels,
+            onDismiss = { showModelPickerDialog = false }
+        )
+    }
+
+    if (showErrorLogDialog) {
+        ErrorLogDialog(
+            entries = errorLogs,
+            onClear = viewModel::clearErrorLogs,
+            onCopied = {
+                scope.launch {
+                    snackbarHostState.showSnackbar("Copied diagnostic error log to clipboard.")
+                }
+            },
+            onDismiss = { showErrorLogDialog = false }
+        )
     }
 }

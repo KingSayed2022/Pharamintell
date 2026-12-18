@@ -1,6 +1,7 @@
 package com.example.data.repository
 
 import android.util.Log
+import com.example.core.AppErrorLogger
 import com.example.data.local.PdfGroundingContext
 import com.example.data.model.ComplianceQaMessage
 import com.example.data.model.ComplianceQaStructuredAnswer
@@ -120,35 +121,38 @@ class AiComplianceService {
             "ICH (Q7/Q8/Q9/Q10/Q11/Q12), WHO TRS, EU GMP & Annex 11, Health Canada, CDSCO Schedule M, and GAMP 5. " +
             "When relevant excerpts from the user's PDF library are provided, prioritize them and cite the exact PDF filename and page number(s) in 'source' and 'reference'."
 
-    private val primaryQaModel by lazy { createModel(PRIMARY_MODEL, qaSchema, 4096, ThinkingLevel.LOW, qaSystemPrompt) }
-    private val fallbackQaModel by lazy { createModel(FALLBACK_MODEL, qaSchema, 4096, ThinkingLevel.MINIMAL, qaSystemPrompt) }
+    private val primaryQaModel by lazy { createModel(PRIMARY_MODEL, qaSchema, 8192, ThinkingLevel.LOW, qaSystemPrompt) }
+    private val fallbackQaModel by lazy { createModel(FALLBACK_MODEL, qaSchema, 8192, ThinkingLevel.MINIMAL, qaSystemPrompt) }
 
     private val situationSystemPrompt =
         "You are GMPilot, a senior pharma QA inspection readiness and FDA 483 analyst. " +
             "Evaluate observed batch record, lab, CSV, or manufacturing situations against US FDA Form 483 precedents, " +
             "ICH, WHO, EU GMP, Health Canada, CDSCO guidelines, and matched excerpts from the user's PDF library."
 
-    private val primarySituationModel by lazy { createModel(PRIMARY_MODEL, situationSchema, 4096, ThinkingLevel.LOW, situationSystemPrompt) }
-    private val fallbackSituationModel by lazy { createModel(FALLBACK_MODEL, situationSchema, 4096, ThinkingLevel.MINIMAL, situationSystemPrompt) }
+    private val primarySituationModel by lazy { createModel(PRIMARY_MODEL, situationSchema, 8192, ThinkingLevel.LOW, situationSystemPrompt) }
+    private val fallbackSituationModel by lazy { createModel(FALLBACK_MODEL, situationSchema, 8192, ThinkingLevel.MINIMAL, situationSystemPrompt) }
 
     private val draftSystemPrompt =
         "You are GMPilot, a pharmaceutical Quality Assurance technical writer. " +
             "Draft clear, audit-ready cGMP SOPs and validation/CAPA protocols aligned with 21 CFR 211, ALCOA+ data integrity, ICH Q10, and GAMP."
 
-    private val primaryDraftModel by lazy { createModel(PRIMARY_MODEL, draftSchema, 6144, ThinkingLevel.LOW, draftSystemPrompt) }
-    private val fallbackDraftModel by lazy { createModel(FALLBACK_MODEL, draftSchema, 6144, ThinkingLevel.MINIMAL, draftSystemPrompt) }
+    private val primaryDraftModel by lazy { createModel(PRIMARY_MODEL, draftSchema, 8192, ThinkingLevel.LOW, draftSystemPrompt) }
+    private val fallbackDraftModel by lazy { createModel(FALLBACK_MODEL, draftSchema, 8192, ThinkingLevel.MINIMAL, draftSystemPrompt) }
 
     private fun isTransientAiFailure(e: Exception): Boolean {
         if (e is RequestTimeoutException || e is QuotaExceededException) return true
-        if (e is ServerException) {
-            val message = e.message.orEmpty().lowercase()
-            if ("app check" in message || NON_TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message)) {
-                return false
-            }
-            return TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message) ||
-                TRANSIENT_SERVER_ERROR_PHRASES.any { it in message }
+        val message = e.message.orEmpty().lowercase()
+        val causeMessage = e.cause?.message.orEmpty().lowercase()
+        val combined = "$message $causeMessage"
+        if ("app check" in combined || NON_TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(combined)) {
+            return false
         }
-        return false
+        if (e is ServerException) {
+            return TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(combined) ||
+                TRANSIENT_SERVER_ERROR_PHRASES.any { it in combined }
+        }
+        val name = e::class.simpleName.orEmpty().lowercase()
+        return "unknown" in name || "ioexception" in name || "socket" in combined || "timeout" in combined
     }
 
     private suspend fun <T> runWithFallback(
@@ -160,14 +164,42 @@ class AiComplianceService {
             return withTimeout(PRIMARY_TIMEOUT_MS) { block(primary) }
         } catch (e: TimeoutCancellationException) {
             currentCoroutineContext().ensureActive()
-            Log.w(AI_TAG, "Primary model timed out after ${PRIMARY_TIMEOUT_MS}ms; falling back", e)
+            AppErrorLogger.log("AiService", "Primary model ($PRIMARY_MODEL) timed out after ${PRIMARY_TIMEOUT_MS}ms; trying fallback", e)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            if (!isTransientAiFailure(e)) throw e
-            Log.w(AI_TAG, "Primary model hit transient error; falling back", e)
+            if (!isTransientAiFailure(e)) {
+                AppErrorLogger.log("AiService", "Primary model ($PRIMARY_MODEL) non-transient failure", e)
+                throw e
+            }
+            AppErrorLogger.log("AiService", "Primary model ($PRIMARY_MODEL) transient failure; trying fallback", e)
         }
-        return withTimeout(FALLBACK_TIMEOUT_MS) { block(fallback) }
+        return try {
+            withTimeout(FALLBACK_TIMEOUT_MS) { block(fallback) }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            AppErrorLogger.log("AiService", "Fallback model ($FALLBACK_MODEL) failed", e)
+            throw e
+        }
+    }
+
+    private fun parseJsonSafely(raw: String, operation: String): JSONObject {
+        val cleaned = raw.trim()
+            .removePrefix("```json")
+            .removePrefix("```")
+            .removeSuffix("```")
+            .trim()
+        return try {
+            JSONObject(cleaned)
+        } catch (e: Exception) {
+            AppErrorLogger.log(
+                "AiJsonParse",
+                "$operation returned invalid JSON (${cleaned.length} chars): ${cleaned.take(240)}",
+                e
+            )
+            throw IllegalStateException("AI response format error during $operation. Check Error Log for details.", e)
+        }
     }
 
     suspend fun answerComplianceQuestion(
@@ -226,7 +258,7 @@ class AiComplianceService {
         }
 
         if (jsonString.isBlank()) throw IllegalStateException("AI returned an empty answer.")
-        val json = JSONObject(jsonString)
+        val json = parseJsonSafely(jsonString, "AskQuestion")
         val fallbackSource = pdfGrounding.matchedExcerpts.firstOrNull()?.let { "${it.fileName}, Page ${it.pageNumber}" }
             ?: "Regulatory cGMP Guidance"
         return ComplianceQaStructuredAnswer(
@@ -277,7 +309,7 @@ class AiComplianceService {
         }
 
         if (jsonString.isBlank()) throw IllegalStateException("AI returned an empty situation analysis.")
-        val json = JSONObject(jsonString)
+        val json = parseJsonSafely(jsonString, "SituationObserved")
         val casesArray = json.optJSONArray("similarCases")
         val cases = if (casesArray != null) {
             (0 until casesArray.length()).mapNotNull { i ->
@@ -342,7 +374,7 @@ class AiComplianceService {
         }
 
         if (jsonString.isBlank()) throw IllegalStateException("AI returned an empty draft.")
-        val json = JSONObject(jsonString)
+        val json = parseJsonSafely(jsonString, "CreateDocument")
         val sectionsArray = json.optJSONArray("sections")
         val sections = if (sectionsArray != null) {
             (0 until sectionsArray.length()).mapNotNull { i ->

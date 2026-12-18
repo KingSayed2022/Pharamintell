@@ -11,10 +11,12 @@ import android.os.ParcelFileDescriptor
 import android.provider.OpenableColumns
 import android.util.Log
 import androidx.core.content.FileProvider
+import com.example.core.AppErrorLogger
 import com.example.data.model.DraftedDocumentResult
 import com.example.data.model.Fda483RecordEntity
 import com.example.data.model.PdfDocumentEntity
 import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
+import com.tom_roush.pdfbox.io.MemoryUsageSetting
 import com.tom_roush.pdfbox.pdmodel.PDDocument
 import com.tom_roush.pdfbox.text.PDFTextStripper
 import kotlinx.coroutines.Dispatchers
@@ -209,7 +211,7 @@ class PdfStorageManager(private val context: Context) {
         val extracted = mutableListOf<Pair<Int, String>>()
         try {
             ensurePdfBoxInitialized()
-            PDDocument.load(pdfFile).use { pdDoc ->
+            PDDocument.load(pdfFile, MemoryUsageSetting.setupTempFileOnly()).use { pdDoc ->
                 val totalPages = pdDoc.numberOfPages
                 val stripper = PDFTextStripper()
                 for (page in 1..totalPages) {
@@ -227,7 +229,7 @@ class PdfStorageManager(private val context: Context) {
             }
             writeIndexFile(indexFile, extracted)
         } catch (e: Exception) {
-            Log.w(TAG, "Failed to extract text index for ${pdfFile.name}", e)
+            AppErrorLogger.log("PdfStorage", "Failed to extract text index for ${pdfFile.name}", e)
         }
         return extracted
     }

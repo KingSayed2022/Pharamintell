@@ -120,3 +120,54 @@ data class DraftedDocumentResult(
     val sections: List<Pair<String, String>>,
     val rawText: String
 )
+
+enum class AiProviderMode(val label: String, val shortLabel: String) {
+    GEMINI("Cloud AI (Gemini)", "Gemini"),
+    OPENROUTER("OpenRouter (Free)", "OpenRouter"),
+    OFFLINE("Offline Search", "Offline")
+}
+
+data class OpenRouterModelInfo(
+    val id: String,
+    val displayName: String,
+    val contextLength: Int = 0
+)
+
+data class OpenRouterConfigState(
+    val hasUserKey: Boolean = false,
+    val selectedModelId: String = DEFAULT_OPENROUTER_MODEL,
+    val autoSwitchFreeModels: Boolean = true,
+    val availableFreeModels: List<OpenRouterModelInfo> = DEFAULT_OPENROUTER_MODELS,
+    val isRefreshingModels: Boolean = false,
+    val lastRefreshedLabel: String = "Built-in list — tap Refresh for live free models",
+    val lastModelUsed: String? = null
+) {
+    val isConfigured: Boolean get() = hasUserKey
+    val keySourceLabel: String
+        get() = if (hasUserKey) {
+            "Encrypted on this phone only"
+        } else {
+            "Not set — paste your key below"
+        }
+    val selectedModelDisplayName: String
+        get() = availableFreeModels.firstOrNull { it.id == selectedModelId }?.displayName
+            ?: selectedModelId
+
+    companion object {
+        const val DEFAULT_OPENROUTER_MODEL = "openrouter/free"
+        val DEFAULT_OPENROUTER_MODELS = listOf(
+            OpenRouterModelInfo(
+                id = "openrouter/free",
+                displayName = "Auto Free Router (Recommended)"
+            ),
+            OpenRouterModelInfo(
+                id = "nvidia/nemotron-3-ultra-550b-a55b:free",
+                displayName = "NVIDIA Nemotron 3 Ultra (Free)"
+            ),
+            OpenRouterModelInfo(
+                id = "nvidia/nemotron-3.5-lightning:free",
+                displayName = "NVIDIA Nemotron 3.5 Lightning (Free)"
+            )
+        )
+    }
+}
