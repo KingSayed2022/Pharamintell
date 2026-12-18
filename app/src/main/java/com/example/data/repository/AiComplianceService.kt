@@ -1,0 +1,357 @@
+package com.example.data.repository
+
+import android.util.Log
+import com.example.data.model.ComplianceQaMessage
+import com.example.data.model.ComplianceQaStructuredAnswer
+import com.example.data.model.DocumentDraftType
+import com.example.data.model.DraftedDocumentResult
+import com.example.data.model.Fda483RecordEntity
+import com.example.data.model.SimilarCaseMatch
+import com.example.data.model.SituationAnalysisResult
+import com.google.firebase.Firebase
+import com.google.firebase.ai.GenerativeModel
+import com.google.firebase.ai.ai
+import com.google.firebase.ai.type.QuotaExceededException
+import com.google.firebase.ai.type.RequestTimeoutException
+import com.google.firebase.ai.type.Schema
+import com.google.firebase.ai.type.ServerException
+import com.google.firebase.ai.type.ThinkingLevel
+import com.google.firebase.ai.type.content
+import com.google.firebase.ai.type.generationConfig
+import com.google.firebase.ai.type.thinkingConfig
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withTimeout
+import org.json.JSONObject
+
+private const val AI_TAG = "AiComplianceService"
+private const val PRIMARY_MODEL = "gemini-4-hydrogen"
+private const val FALLBACK_MODEL = "gemini-3.5-flash-lite"
+private const val PRIMARY_TIMEOUT_MS = 25_000L
+private const val FALLBACK_TIMEOUT_MS = 35_000L
+
+private val TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:429|503|504)\\b")
+private val NON_TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:400|401|403)\\b")
+private val TRANSIENT_SERVER_ERROR_PHRASES = listOf(
+    "unavailable",
+    "overloaded",
+    "high demand",
+    "resource exhausted",
+    "resource_exhausted",
+    "quota",
+    "rate limit",
+    "too many requests",
+    "deadline exceeded",
+)
+
+data class AttachedPdfPayload(
+    val fileName: String,
+    val bytes: ByteArray
+)
+
+class AiComplianceService {
+
+    private val qaSchema = Schema.obj(
+        properties = mapOf(
+            "answer" to Schema.string(description = "Clear, accurate regulatory / cGMP explanation"),
+            "reference" to Schema.string(description = "Exact regulatory citation (e.g., FDA, Data Integrity (Q&A), 2018, Q3, p.12 or 21 CFR 211.68)"),
+            "example" to Schema.string(description = "Practical real-world cGMP shop-floor or lab example"),
+            "source" to Schema.string(description = "Primary source document or attached PDF filename & section/page")
+        )
+    )
+
+    private val situationSchema = Schema.obj(
+        properties = mapOf(
+            "situationSummary" to Schema.string(description = "Concise summary of the observed deviation or compliance issue"),
+            "regulatoryRiskLevel" to Schema.enumeration(
+                values = listOf("HIGH", "MODERATE", "LOW"),
+                description = "Severity risk during an FDA/EMA inspection"
+            ),
+            "similarCases" to Schema.array(
+                items = Schema.obj(
+                    properties = mapOf(
+                        "citationLabel" to Schema.string(description = "Short citation such as 'FDA 483 – 2023' or 'ICH Q7 – 7.1.4'"),
+                        "detail" to Schema.string(description = "How that precedent or guideline section relates to this situation")
+                    )
+                ),
+                description = "3 to 5 similar FDA 483 cases and ICH/21 CFR guideline sections"
+            ),
+            "rootCauseAndImpact" to Schema.string(description = "Compliance impact on batch quality, data integrity, and audit readiness"),
+            "immediateCapaSteps" to Schema.array(
+                items = Schema.string(),
+                description = "Concrete immediate containment and CAPA steps"
+            ),
+            "primaryReference" to Schema.string(description = "Primary regulatory reference string")
+        )
+    )
+
+    private val draftSchema = Schema.obj(
+        properties = mapOf(
+            "title" to Schema.string(description = "Formal cGMP SOP or Protocol title"),
+            "docNumber" to Schema.string(description = "Controlled document code such as SOP-QA-042 or VAL-PRO-019"),
+            "sections" to Schema.array(
+                items = Schema.obj(
+                    properties = mapOf(
+                        "heading" to Schema.string(description = "Section heading such as 1. Purpose, 2. Scope, 3. Responsibilities, 4. Procedure, 5. Data Integrity & References"),
+                        "body" to Schema.string(description = "Detailed inspection-ready section content")
+                    )
+                ),
+                description = "Ordered sections of the drafted SOP or Protocol"
+            )
+        )
+    )
+
+    private fun jsonConfig(schema: Schema, maxTokens: Int, level: ThinkingLevel) = generationConfig {
+        responseMimeType = "application/json"
+        responseSchema = schema
+        maxOutputTokens = maxTokens
+        thinkingConfig = thinkingConfig {
+            thinkingLevel = level
+        }
+    }
+
+    private fun createModel(modelName: String, schema: Schema, maxTokens: Int, level: ThinkingLevel, systemText: String): GenerativeModel =
+        Firebase.ai.generativeModel(
+            modelName = modelName,
+            generationConfig = jsonConfig(schema, maxTokens, level),
+            systemInstruction = content { text(systemText) }
+        )
+
+    private val qaSystemPrompt =
+        "You are GMPilot, a pharmaceutical cGMP and FDA regulatory compliance AI specialist. " +
+            "Answer questions accurately using FDA Guidance (e.g., Data Integrity Q&A 2018, OOS Guidance, Process Validation), " +
+            "21 CFR Parts 210/211/11, ICH Q7/Q9/Q10, EU Annex 11, and any attached user PDFs. " +
+            "If an answer comes from an attached PDF, cite its exact filename and section/page in 'source' and 'reference'."
+
+    private val primaryQaModel by lazy { createModel(PRIMARY_MODEL, qaSchema, 4096, ThinkingLevel.LOW, qaSystemPrompt) }
+    private val fallbackQaModel by lazy { createModel(FALLBACK_MODEL, qaSchema, 4096, ThinkingLevel.MINIMAL, qaSystemPrompt) }
+
+    private val situationSystemPrompt =
+        "You are GMPilot, a senior pharma QA inspection readiness and FDA 483 analyst. " +
+            "Evaluate observed batch record, lab, or manufacturing situations against US FDA Form 483 precedents, " +
+            "ICH guidelines (Q7, Q9, Q10), 21 CFR 211, and attached PDFs."
+
+    private val primarySituationModel by lazy { createModel(PRIMARY_MODEL, situationSchema, 4096, ThinkingLevel.LOW, situationSystemPrompt) }
+    private val fallbackSituationModel by lazy { createModel(FALLBACK_MODEL, situationSchema, 4096, ThinkingLevel.MINIMAL, situationSystemPrompt) }
+
+    private val draftSystemPrompt =
+        "You are GMPilot, a pharmaceutical Quality Assurance technical writer. " +
+            "Draft clear, audit-ready cGMP SOPs and validation/CAPA protocols aligned with 21 CFR 211, ALCOA+ data integrity, and ICH Q10."
+
+    private val primaryDraftModel by lazy { createModel(PRIMARY_MODEL, draftSchema, 6144, ThinkingLevel.LOW, draftSystemPrompt) }
+    private val fallbackDraftModel by lazy { createModel(FALLBACK_MODEL, draftSchema, 6144, ThinkingLevel.MINIMAL, draftSystemPrompt) }
+
+    private fun isTransientAiFailure(e: Exception): Boolean {
+        if (e is RequestTimeoutException || e is QuotaExceededException) return true
+        if (e is ServerException) {
+            val message = e.message.orEmpty().lowercase()
+            if ("app check" in message || NON_TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message)) {
+                return false
+            }
+            return TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message) ||
+                TRANSIENT_SERVER_ERROR_PHRASES.any { it in message }
+        }
+        return false
+    }
+
+    private suspend fun <T> runWithFallback(
+        primary: GenerativeModel,
+        fallback: GenerativeModel,
+        block: suspend (GenerativeModel) -> T
+    ): T {
+        try {
+            return withTimeout(PRIMARY_TIMEOUT_MS) { block(primary) }
+        } catch (e: TimeoutCancellationException) {
+            currentCoroutineContext().ensureActive()
+            Log.w(AI_TAG, "Primary model timed out after ${PRIMARY_TIMEOUT_MS}ms; falling back", e)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (!isTransientAiFailure(e)) throw e
+            Log.w(AI_TAG, "Primary model hit transient error; falling back", e)
+        }
+        return withTimeout(FALLBACK_TIMEOUT_MS) { block(fallback) }
+    }
+
+    suspend fun answerComplianceQuestion(
+        question: String,
+        history: List<ComplianceQaMessage>,
+        attachedPdfs: List<AttachedPdfPayload>,
+        relevant483s: List<Fda483RecordEntity>
+    ): ComplianceQaStructuredAnswer {
+        val fdaContext = if (relevant483s.isEmpty()) {
+            "No matching local 483 records."
+        } else {
+            relevant483s.take(4).joinToString("\n") {
+                "- ${it.obsNumber} (${it.year}, ${it.company}): ${it.title} [${it.citation}] — ${it.summary}"
+            }
+        }
+
+        val recentTurns = history.takeLast(4).joinToString("\n") {
+            val speaker = if (it.isFromUser) "User" else "GMPilot"
+            "$speaker: ${it.questionOrText.take(220)}"
+        }
+
+        val promptContent = content {
+            var totalBytes = 0
+            attachedPdfs.take(2).forEach { pdf ->
+                if (totalBytes + pdf.bytes.size <= 16 * 1024 * 1024) {
+                    totalBytes += pdf.bytes.size
+                    text("Attached User Reference PDF: ${pdf.fileName}")
+                    inlineData(pdf.bytes, "application/pdf")
+                }
+            }
+            text(
+                buildString {
+                    appendLine("Recent conversation context:")
+                    appendLine(recentTurns.ifBlank { "None" })
+                    appendLine("\nRelevant FDA 483 database context:")
+                    appendLine(fdaContext)
+                    appendLine("\nUser Question: $question")
+                    appendLine("Respond with a concise cGMP answer, exact regulatory reference, practical example, and source citation.")
+                }
+            )
+        }
+
+        val jsonString = runWithFallback(primaryQaModel, fallbackQaModel) { model ->
+            val buffer = StringBuilder()
+            model.generateContentStream(promptContent).collect { chunk ->
+                val delta = chunk.text
+                if (!delta.isNullOrEmpty()) buffer.append(delta)
+            }
+            buffer.toString()
+        }
+
+        if (jsonString.isBlank()) throw IllegalStateException("AI returned an empty answer.")
+        val json = JSONObject(jsonString)
+        return ComplianceQaStructuredAnswer(
+            answer = json.optString("answer", "No response generated."),
+            reference = json.optString("reference", "21 CFR Part 211 / ICH Q10"),
+            example = json.optString("example", "Maintain contemporaneous ALCOA+ audit trails."),
+            source = json.optString("source", attachedPdfs.firstOrNull()?.fileName ?: "FDA cGMP Guidance")
+        )
+    }
+
+    suspend fun analyzeObservedSituation(
+        situation: String,
+        relevant483s: List<Fda483RecordEntity>,
+        attachedPdfs: List<AttachedPdfPayload>
+    ): SituationAnalysisResult {
+        val fdaContext = relevant483s.take(6).joinToString("\n") {
+            "- ${it.obsNumber} (${it.year}): ${it.title} [${it.citation}] — ${it.summary}"
+        }
+
+        val promptContent = content {
+            var totalBytes = 0
+            attachedPdfs.take(1).forEach { pdf ->
+                if (totalBytes + pdf.bytes.size <= 14 * 1024 * 1024) {
+                    totalBytes += pdf.bytes.size
+                    text("Attached User SOP/Guideline PDF: ${pdf.fileName}")
+                    inlineData(pdf.bytes, "application/pdf")
+                }
+            }
+            text(
+                "Observed Situation: $situation\n\n" +
+                    "Local FDA 483 Records for comparison:\n$fdaContext\n\n" +
+                    "Identify regulatory risk level, similar FDA 483 / ICH / 21 CFR cases, compliance impact, and immediate CAPA steps."
+            )
+        }
+
+        val jsonString = runWithFallback(primarySituationModel, fallbackSituationModel) { model ->
+            val buffer = StringBuilder()
+            model.generateContentStream(promptContent).collect { chunk ->
+                val delta = chunk.text
+                if (!delta.isNullOrEmpty()) buffer.append(delta)
+            }
+            buffer.toString()
+        }
+
+        if (jsonString.isBlank()) throw IllegalStateException("AI returned an empty situation analysis.")
+        val json = JSONObject(jsonString)
+        val casesArray = json.optJSONArray("similarCases")
+        val cases = if (casesArray != null) {
+            (0 until casesArray.length()).mapNotNull { i ->
+                val obj = casesArray.optJSONObject(i) ?: return@mapNotNull null
+                SimilarCaseMatch(
+                    citationLabel = obj.optString("citationLabel", "FDA 483"),
+                    detail = obj.optString("detail", "")
+                )
+            }
+        } else emptyList()
+
+        val capaArray = json.optJSONArray("immediateCapaSteps")
+        val capas = if (capaArray != null) {
+            (0 until capaArray.length()).mapNotNull { capaArray.optString(it).takeIf { s -> s.isNotBlank() } }
+        } else emptyList()
+
+        return SituationAnalysisResult(
+            situationSummary = json.optString("situationSummary", situation),
+            regulatoryRiskLevel = json.optString("regulatoryRiskLevel", "MODERATE"),
+            similarCases = cases,
+            rootCauseAndImpact = json.optString("rootCauseAndImpact", ""),
+            immediateCapaSteps = capas,
+            primaryReference = json.optString("primaryReference", "21 CFR 211 / ICH Q7")
+        )
+    }
+
+    suspend fun draftComplianceDocument(
+        docType: DocumentDraftType,
+        topicOrContext: String
+    ): DraftedDocumentResult {
+        if (docType == DocumentDraftType.ANSWER_PDF) {
+            val sections = listOf(
+                "1. Compliance Summary" to topicOrContext.trim()
+            )
+            return DraftedDocumentResult(
+                docType = docType,
+                title = "GMPilot Compliance Reference Export",
+                docNumber = "GMP-EXP-${(System.currentTimeMillis() % 10000).toString().padStart(4, '0')}",
+                sections = sections,
+                rawText = topicOrContext.trim()
+            )
+        }
+
+        val docKind = if (docType == DocumentDraftType.SOP) {
+            "Standard Operating Procedure (SOP)"
+        } else {
+            "Validation / CAPA Investigation Protocol"
+        }
+
+        val prompt =
+            "Draft a structured, inspection-ready pharmaceutical $docKind based on the following topic or compliance finding:\n" +
+                "$topicOrContext\n\n" +
+                "Include sections: 1. Purpose, 2. Scope, 3. Responsibilities, 4. Step-by-Step Procedure, 5. Data Integrity & ALCOA+ Controls, 6. Regulatory References."
+
+        val jsonString = runWithFallback(primaryDraftModel, fallbackDraftModel) { model ->
+            val buffer = StringBuilder()
+            model.generateContentStream(prompt).collect { chunk ->
+                val delta = chunk.text
+                if (!delta.isNullOrEmpty()) buffer.append(delta)
+            }
+            buffer.toString()
+        }
+
+        if (jsonString.isBlank()) throw IllegalStateException("AI returned an empty draft.")
+        val json = JSONObject(jsonString)
+        val sectionsArray = json.optJSONArray("sections")
+        val sections = if (sectionsArray != null) {
+            (0 until sectionsArray.length()).mapNotNull { i ->
+                val obj = sectionsArray.optJSONObject(i) ?: return@mapNotNull null
+                val heading = obj.optString("heading", "Section ${i + 1}")
+                val body = obj.optString("body", "")
+                if (body.isNotBlank()) heading to body else null
+            }
+        } else emptyList()
+
+        val rawText = sections.joinToString("\n\n") { "${it.first}\n${it.second}" }
+        return DraftedDocumentResult(
+            docType = docType,
+            title = json.optString("title", "cGMP $docKind"),
+            docNumber = json.optString("docNumber", if (docType == DocumentDraftType.SOP) "SOP-QA-001" else "PRO-CAPA-001"),
+            sections = sections,
+            rawText = rawText
+        )
+    }
+}

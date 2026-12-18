@@ -1,0 +1,343 @@
+package com.example
+
+import android.app.Application
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.EditNote
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material3.CenterAlignedTopAppBar
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Text
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.credentials.CredentialManager
+import androidx.lifecycle.ViewModelProvider.AndroidViewModelFactory.Companion.APPLICATION_KEY
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.lifecycle.viewmodel.initializer
+import androidx.lifecycle.viewmodel.viewModelFactory
+import com.example.core.attemptAutoSignIn
+import com.example.core.configureAppCheck
+import com.example.core.onGoogleSignInClicked
+import com.example.core.signOutUser
+import com.example.data.local.DocumentExporter
+import com.example.data.local.PdfStorageManager
+import com.example.data.repository.AiComplianceService
+import com.example.data.repository.ComplianceRepository
+import com.example.ui.screens.AskQuestionScreen
+import com.example.ui.screens.CreateDocumentScreen
+import com.example.ui.screens.Fda483SearchScreen
+import com.example.ui.screens.HomeScreen
+import com.example.ui.screens.MyPdfsScreen
+import com.example.ui.screens.SettingsScreen
+import com.example.ui.screens.SheetsRecordsScreen
+import com.example.ui.screens.SituationObservedScreen
+import com.example.ui.theme.PharmaGuardTheme
+import com.example.ui.viewmodel.GmPilotViewModel
+import com.google.firebase.Firebase
+import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.auth.auth
+import kotlinx.coroutines.launch
+
+private enum class GmPilotRoute(val title: String) {
+    HOME("GMPilot"),
+    ASK_QUESTION("Ask a Question"),
+    SITUATION("Situation Observed"),
+    FDA_483("FDA 483 Search"),
+    SHEETS("Google Sheets View"),
+    CREATE_DOC("Create Document"),
+    MY_PDFS("My PDFs"),
+    SETTINGS("Settings")
+}
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+
+        // Configure App Check with launch intent before any UI, ViewModels, or Firebase operations.
+        configureAppCheck(this, intent)
+
+        enableEdgeToEdge()
+        setContent {
+            PharmaGuardTheme {
+                GmPilotApp()
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun GmPilotApp(auth: FirebaseAuth = Firebase.auth) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val credentialManager = remember(context) { CredentialManager.create(context) }
+
+    var currentUser by remember { mutableStateOf(auth.currentUser) }
+    DisposableEffect(auth) {
+        val listener = FirebaseAuth.AuthStateListener { firebaseAuth ->
+            currentUser = firebaseAuth.currentUser
+        }
+        auth.addAuthStateListener(listener)
+        onDispose { auth.removeAuthStateListener(listener) }
+    }
+
+    // Silently restore previously authorized Google account if available; offline mode stays usable if not.
+    LaunchedEffect(Unit) {
+        attemptAutoSignIn(
+            context = context,
+            credentialManager = credentialManager,
+            onAuthSuccess = { currentUser = auth.currentUser },
+            onUnauthenticated = {},
+            scope = scope
+        )
+    }
+
+    val viewModel: GmPilotViewModel = viewModel(
+        factory = viewModelFactory {
+            initializer {
+                val app = checkNotNull(this[APPLICATION_KEY]) as Application
+                GmPilotViewModel(
+                    repository = ComplianceRepository(app),
+                    pdfStorage = PdfStorageManager(app),
+                    exporter = DocumentExporter(app),
+                    aiService = AiComplianceService()
+                )
+            }
+        }
+    )
+
+    val pdfDocuments by viewModel.pdfDocuments.collectAsStateWithLifecycle()
+    val fda483Records by viewModel.fda483Records.collectAsStateWithLifecycle()
+    val complianceHistory by viewModel.complianceHistory.collectAsStateWithLifecycle()
+    val qaMessages by viewModel.qaMessages.collectAsStateWithLifecycle()
+    val isQaLoading by viewModel.isQaLoading.collectAsStateWithLifecycle()
+    val qaError by viewModel.qaError.collectAsStateWithLifecycle()
+    val situationState by viewModel.situationState.collectAsStateWithLifecycle()
+    val draftState by viewModel.draftState.collectAsStateWithLifecycle()
+    val lastSyncedLabel by viewModel.lastSyncedLabel.collectAsStateWithLifecycle()
+    val isSyncing by viewModel.isSyncing.collectAsStateWithLifecycle()
+    val statusMessage by viewModel.statusMessage.collectAsStateWithLifecycle()
+    val pendingDocumentTopic by viewModel.pendingDocumentTopic.collectAsStateWithLifecycle()
+
+    var currentRoute by rememberSaveable { mutableStateOf(GmPilotRoute.HOME) }
+    val snackbarHostState = remember { SnackbarHostState() }
+
+    LaunchedEffect(statusMessage) {
+        val msg = statusMessage
+        if (!msg.isNullOrBlank()) {
+            snackbarHostState.showSnackbar(msg)
+            viewModel.clearStatusMessage()
+        }
+    }
+
+    BackHandler(enabled = currentRoute != GmPilotRoute.HOME) {
+        currentRoute = GmPilotRoute.HOME
+    }
+
+    val launchGoogleSignIn: (syncAfterSignIn: Boolean) -> Unit = { syncAfterSignIn ->
+        onGoogleSignInClicked(
+            context = context,
+            credentialManager = credentialManager,
+            onAuthSuccess = {
+                currentUser = auth.currentUser
+                if (syncAfterSignIn) {
+                    viewModel.syncWithCloud()
+                } else {
+                    scope.launch {
+                        snackbarHostState.showSnackbar("Signed in to Google Sync.")
+                    }
+                }
+            },
+            onAuthError = { err ->
+                scope.launch {
+                    snackbarHostState.showSnackbar(err)
+                }
+            },
+            scope = scope
+        )
+    }
+
+    Scaffold(
+        contentWindowInsets = WindowInsets.safeDrawing,
+        snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
+        topBar = {
+            CenterAlignedTopAppBar(
+                title = {
+                    Text(
+                        text = currentRoute.title,
+                        style = MaterialTheme.typography.titleLarge
+                    )
+                },
+                navigationIcon = {
+                    if (currentRoute != GmPilotRoute.HOME) {
+                        IconButton(
+                            onClick = { currentRoute = GmPilotRoute.HOME },
+                            modifier = Modifier.testTag("topbar_back_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                                contentDescription = "Back to Home"
+                            )
+                        }
+                    }
+                },
+                actions = {
+                    if (currentRoute == GmPilotRoute.HOME) {
+                        IconButton(
+                            onClick = { currentRoute = GmPilotRoute.CREATE_DOC },
+                            modifier = Modifier.testTag("topbar_create_doc_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.EditNote,
+                                contentDescription = "Create Document",
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                        IconButton(
+                            onClick = { currentRoute = GmPilotRoute.SETTINGS },
+                            modifier = Modifier.testTag("topbar_settings_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Settings,
+                                contentDescription = "Settings",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                },
+                colors = TopAppBarDefaults.centerAlignedTopAppBarColors(
+                    containerColor = MaterialTheme.colorScheme.surface
+                )
+            )
+        }
+    ) { innerPadding ->
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
+        ) {
+            when (currentRoute) {
+                GmPilotRoute.HOME -> HomeScreen(
+                    pdfCount = pdfDocuments.size,
+                    activePdfCount = pdfDocuments.count { it.selectedForAi },
+                    fda483Count = fda483Records.size,
+                    signedInEmail = currentUser?.email,
+                    onOpenAskQuestion = { currentRoute = GmPilotRoute.ASK_QUESTION },
+                    onOpenSituationObserved = { currentRoute = GmPilotRoute.SITUATION },
+                    onOpenFda483s = { currentRoute = GmPilotRoute.FDA_483 },
+                    onOpenGoogleSheets = { currentRoute = GmPilotRoute.SHEETS },
+                    onOpenMyPdfs = { currentRoute = GmPilotRoute.MY_PDFS },
+                    onOpenSettings = { currentRoute = GmPilotRoute.SETTINGS },
+                    onOpenCreateDocument = {
+                        viewModel.prepareDocumentTopic("")
+                        currentRoute = GmPilotRoute.CREATE_DOC
+                    }
+                )
+
+                GmPilotRoute.ASK_QUESTION -> AskQuestionScreen(
+                    messages = qaMessages,
+                    isLoading = isQaLoading,
+                    errorMessage = qaError,
+                    selectedPdfs = pdfDocuments.filter { it.selectedForAi },
+                    onAskQuestion = viewModel::askQuestion,
+                    onManagePdfs = { currentRoute = GmPilotRoute.MY_PDFS },
+                    onDraftDocumentFromAnswer = { answerContext ->
+                        viewModel.prepareDocumentTopic(answerContext)
+                        currentRoute = GmPilotRoute.CREATE_DOC
+                    }
+                )
+
+                GmPilotRoute.SITUATION -> SituationObservedScreen(
+                    situationState = situationState,
+                    onSearchAndAnalyse = viewModel::analyzeSituation,
+                    onCreateDocumentFromAnalysis = { analysisContext ->
+                        viewModel.prepareDocumentTopic(analysisContext)
+                        currentRoute = GmPilotRoute.CREATE_DOC
+                    }
+                )
+
+                GmPilotRoute.FDA_483 -> Fda483SearchScreen(
+                    records = fda483Records,
+                    onViewInSheets = { currentRoute = GmPilotRoute.SHEETS },
+                    onExportToExcel = viewModel::export483RecordsToCsv
+                )
+
+                GmPilotRoute.SHEETS -> SheetsRecordsScreen(
+                    records = fda483Records,
+                    lastSyncedLabel = lastSyncedLabel,
+                    isSyncing = isSyncing,
+                    signedInEmail = currentUser?.email,
+                    onSyncNow = viewModel::syncWithCloud,
+                    onRequestGoogleSignIn = { launchGoogleSignIn(true) },
+                    onExportCsv = viewModel::export483RecordsToCsv,
+                    onOpenGoogleSheetsApp = viewModel::openGoogleSheetsApp,
+                    onAddRecord = viewModel::addManual483Record,
+                    onDeleteRecord = viewModel::delete483Record
+                )
+
+                GmPilotRoute.CREATE_DOC -> CreateDocumentScreen(
+                    pendingTopic = pendingDocumentTopic,
+                    draftState = draftState,
+                    onGenerateDocument = viewModel::generateDocument,
+                    onSharePdf = viewModel::exportDraftAsPdfAndShare,
+                    getDraftPdfBytes = viewModel::getDraftPdfBytes,
+                    onSaveFeedback = { msg ->
+                        scope.launch { snackbarHostState.showSnackbar(msg) }
+                    }
+                )
+
+                GmPilotRoute.MY_PDFS -> MyPdfsScreen(
+                    pdfs = pdfDocuments,
+                    onImportPdfs = viewModel::importPdfs,
+                    onTogglePdfForAi = viewModel::togglePdfForAi,
+                    onOpenPdfExternally = viewModel::openPdfExternally,
+                    onDeletePdf = viewModel::deletePdf
+                )
+
+                GmPilotRoute.SETTINGS -> SettingsScreen(
+                    signedInEmail = currentUser?.email,
+                    pdfCount = pdfDocuments.size,
+                    fda483Count = fda483Records.size,
+                    historyCount = complianceHistory.size,
+                    lastSyncedLabel = lastSyncedLabel,
+                    isSyncing = isSyncing,
+                    onSignInClick = { launchGoogleSignIn(false) },
+                    onSignOutClick = {
+                        signOutUser(credentialManager, scope) {
+                            currentUser = null
+                        }
+                    },
+                    onSyncNow = viewModel::syncWithCloud
+                )
+            }
+        }
+    }
+}

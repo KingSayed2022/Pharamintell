@@ -1,0 +1,9 @@
+<resources>
+    <string name="app_name">PharmaGuard AI</string>
+    <string name="brand_title">GMPilot</string>
+    <string name="brand_subtitle">Your Pharma Compliance Assistant</string>
+    <string name="sign_in_with_google">Sign in with Google</string>
+    <string name="sign_out">Sign out</string>
+    <string name="ready_to_help">Ready to Help!</string>
+    <string name="disclaimer_regulatory">Regulatory guidance support tool. Always verify final cGMP, SOP, and CAPA decisions against approved quality systems.</string>
+</resources>

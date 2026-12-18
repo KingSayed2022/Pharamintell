@@ -1,0 +1,6 @@
+{
+  "name": "PharmaGuard AI",
+  "description": "AI-powered medication safety, drug interaction intelligence, and packaging verification companion.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

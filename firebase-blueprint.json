@@ -1,0 +1,66 @@
+{
+  "entities": {
+    "Synced483Record": {
+      "title": "Synced483Record",
+      "description": "An FDA 483 observation record synced for the user.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "obsNumber": { "type": "string" },
+        "year": { "type": "integer" },
+        "company": { "type": "string" },
+        "category": { "type": "string" },
+        "title": { "type": "string" },
+        "citation": { "type": "string" },
+        "summary": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "userId",
+        "obsNumber",
+        "year",
+        "company",
+        "category",
+        "title",
+        "citation",
+        "summary",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ComplianceNoteRecord": {
+      "title": "ComplianceNoteRecord",
+      "description": "A saved Q&A answer, situation analysis, or drafted compliance document.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "noteType": { "type": "string", "enum": ["QA", "SITUATION", "DOCUMENT"] },
+        "title": { "type": "string" },
+        "body": { "type": "string" },
+        "reference": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "userId",
+        "noteType",
+        "title",
+        "body",
+        "reference",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/fda_483_records/{recordId}": {
+      "schema": { "$ref": "#/entities/Synced483Record" },
+      "description": "User-synced FDA Form 483 observation records."
+    },
+    "/users/{userId}/compliance_notes/{noteId}": {
+      "schema": { "$ref": "#/entities/ComplianceNoteRecord" },
+      "description": "User-saved compliance Q&As, situation analyses, and SOP/protocol drafts."
+    }
+  }
+}
