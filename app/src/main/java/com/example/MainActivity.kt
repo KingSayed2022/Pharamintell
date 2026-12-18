@@ -6,6 +6,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.animation.Crossfade
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
@@ -51,6 +52,8 @@ import com.example.data.local.DocumentExporter
 import com.example.data.local.PdfStorageManager
 import com.example.data.repository.AiComplianceService
 import com.example.data.repository.ComplianceRepository
+import com.example.ui.components.DeveloperBottomBanner
+import com.example.ui.components.DeveloperIntroScreen
 import com.example.ui.screens.AskQuestionScreen
 import com.example.ui.screens.CreateDocumentScreen
 import com.example.ui.screens.Fda483SearchScreen
@@ -64,6 +67,7 @@ import com.example.ui.viewmodel.GmPilotViewModel
 import com.google.firebase.Firebase
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.auth
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 private enum class GmPilotRoute(val title: String) {
@@ -87,7 +91,22 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         setContent {
             PharmaGuardTheme {
-                GmPilotApp()
+                var showIntro by rememberSaveable { mutableStateOf(true) }
+
+                LaunchedEffect(showIntro) {
+                    if (showIntro) {
+                        delay(2400L)
+                        showIntro = false
+                    }
+                }
+
+                Crossfade(targetState = showIntro, label = "intro_to_app") { isIntro ->
+                    if (isIntro) {
+                        DeveloperIntroScreen(onContinue = { showIntro = false })
+                    } else {
+                        GmPilotApp()
+                    }
+                }
             }
         }
     }
@@ -188,6 +207,9 @@ private fun GmPilotApp(auth: FirebaseAuth = Firebase.auth) {
     Scaffold(
         contentWindowInsets = WindowInsets.safeDrawing,
         snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
+        bottomBar = {
+            DeveloperBottomBanner()
+        },
         topBar = {
             CenterAlignedTopAppBar(
                 title = {
