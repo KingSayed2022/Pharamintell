@@ -5,6 +5,7 @@ import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.local.DocumentExporter
+import com.example.data.local.PdfGroundingContext
 import com.example.data.local.PdfStorageManager
 import com.example.data.model.ComplianceHistoryEntity
 import com.example.data.model.DocumentDraftType
@@ -14,7 +15,6 @@ import com.example.data.model.PdfDocumentEntity
 import com.example.data.model.ComplianceQaMessage
 import com.example.data.model.SituationAnalysisResult
 import com.example.data.repository.AiComplianceService
-import com.example.data.repository.AttachedPdfPayload
 import com.example.data.repository.ComplianceRepository
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
@@ -84,6 +84,9 @@ class GmPilotViewModel(
     private val _isSyncing = MutableStateFlow(false)
     val isSyncing: StateFlow<Boolean> = _isSyncing.asStateFlow()
 
+    private val _isImportingPdfs = MutableStateFlow(false)
+    val isImportingPdfs: StateFlow<Boolean> = _isImportingPdfs.asStateFlow()
+
     private val _statusMessage = MutableStateFlow<String?>(null)
     val statusMessage: StateFlow<String?> = _statusMessage.asStateFlow()
 
@@ -121,14 +124,14 @@ class GmPilotViewModel(
 
         viewModelScope.launch {
             try {
-                val attachedPdfs = loadSelectedPdfPayloads()
+                val pdfGrounding = loadSmartPdfGrounding(clean)
                 val all483s = repository.getAll483Once()
                 val matching483s = rank483Matches(clean, all483s)
 
                 val structured = aiService.answerComplianceQuestion(
                     question = clean,
                     history = historySnapshot,
-                    attachedPdfs = attachedPdfs,
+                    pdfGrounding = pdfGrounding,
                     relevant483s = matching483s
                 )
 
@@ -173,12 +176,12 @@ class GmPilotViewModel(
             try {
                 val all483s = repository.getAll483Once()
                 val matched483s = rank483Matches(clean, all483s)
-                val attachedPdfs = loadSelectedPdfPayloads()
+                val pdfGrounding = loadSmartPdfGrounding(clean)
 
                 val analysis = aiService.analyzeObservedSituation(
                     situation = clean,
                     relevant483s = matched483s,
-                    attachedPdfs = attachedPdfs
+                    pdfGrounding = pdfGrounding
                 )
                 _situationState.value = UiState.Success(analysis)
 
@@ -270,25 +273,30 @@ class GmPilotViewModel(
     }
 
     fun importPdfs(uris: List<Uri>) {
-        if (uris.isEmpty()) return
+        if (uris.isEmpty() || _isImportingPdfs.value) return
         viewModelScope.launch {
-            var imported = 0
-            var lastError: String? = null
-            uris.forEach { uri ->
-                val res = pdfStorage.importPdfFromUri(uri)
-                res.fold(
-                    onSuccess = { entity ->
-                        repository.savePdfDocument(entity)
-                        imported++
-                    },
-                    onFailure = {
-                        lastError = it.localizedMessage ?: "Could not import PDF."
-                    }
-                )
-            }
-            _statusMessage.value = when {
-                imported > 0 -> "Added $imported PDF${if (imported > 1) "s" else ""} to offline library."
-                else -> lastError ?: "No PDF imported."
+            _isImportingPdfs.value = true
+            try {
+                var imported = 0
+                var lastError: String? = null
+                uris.forEach { uri ->
+                    val res = pdfStorage.importPdfFromUri(uri)
+                    res.fold(
+                        onSuccess = { entity ->
+                            repository.savePdfDocument(entity)
+                            imported++
+                        },
+                        onFailure = {
+                            lastError = it.localizedMessage ?: "Could not import PDF."
+                        }
+                    )
+                }
+                _statusMessage.value = when {
+                    imported > 0 -> "Added & indexed $imported PDF${if (imported > 1) "s" else ""} offline."
+                    else -> lastError ?: "No PDF imported."
+                }
+            } finally {
+                _isImportingPdfs.value = false
             }
         }
     }
@@ -296,6 +304,16 @@ class GmPilotViewModel(
     fun togglePdfForAi(doc: PdfDocumentEntity) {
         viewModelScope.launch {
             repository.setPdfSelectedForAi(doc.id, !doc.selectedForAi)
+        }
+    }
+
+    fun setAllPdfsSelectedForAi(selected: Boolean) {
+        viewModelScope.launch {
+            pdfDocuments.value.forEach { doc ->
+                if (doc.selectedForAi != selected) {
+                    repository.setPdfSelectedForAi(doc.id, selected)
+                }
+            }
         }
     }
 
@@ -368,11 +386,9 @@ class GmPilotViewModel(
         }
     }
 
-    private suspend fun loadSelectedPdfPayloads(): List<AttachedPdfPayload> {
-        return repository.getSelectedPdfsForAi().mapNotNull { doc ->
-            val bytes = pdfStorage.readPdfBytesForAi(doc) ?: return@mapNotNull null
-            AttachedPdfPayload(fileName = doc.fileName, bytes = bytes)
-        }
+    private suspend fun loadSmartPdfGrounding(query: String): PdfGroundingContext {
+        val selected = repository.getSelectedPdfsForAi()
+        return pdfStorage.buildSmartGroundingContext(selectedDocs = selected, query = query)
     }
 
     private fun rank483Matches(query: String, records: List<Fda483RecordEntity>): List<Fda483RecordEntity> {

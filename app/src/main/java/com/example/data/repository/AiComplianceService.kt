@@ -1,6 +1,7 @@
 package com.example.data.repository
 
 import android.util.Log
+import com.example.data.local.PdfGroundingContext
 import com.example.data.model.ComplianceQaMessage
 import com.example.data.model.ComplianceQaStructuredAnswer
 import com.example.data.model.DocumentDraftType
@@ -46,19 +47,14 @@ private val TRANSIENT_SERVER_ERROR_PHRASES = listOf(
     "deadline exceeded",
 )
 
-data class AttachedPdfPayload(
-    val fileName: String,
-    val bytes: ByteArray
-)
-
 class AiComplianceService {
 
     private val qaSchema = Schema.obj(
         properties = mapOf(
             "answer" to Schema.string(description = "Clear, accurate regulatory / cGMP explanation"),
-            "reference" to Schema.string(description = "Exact regulatory citation (e.g., FDA, Data Integrity (Q&A), 2018, Q3, p.12 or 21 CFR 211.68)"),
-            "example" to Schema.string(description = "Practical real-world cGMP shop-floor or lab example"),
-            "source" to Schema.string(description = "Primary source document or attached PDF filename & section/page")
+            "reference" to Schema.string(description = "Exact regulatory citation (e.g., ICH Q7 Section 12.10, WHO TRS, EU GMP, CDSCO Schedule M, or FDA Guidance)"),
+            "example" to Schema.string(description = "Practical real-world cGMP shop-floor, CSV, or lab example"),
+            "source" to Schema.string(description = "Primary source PDF filename and page number(s), or standard regulatory guideline")
         )
     )
 
@@ -67,7 +63,7 @@ class AiComplianceService {
             "situationSummary" to Schema.string(description = "Concise summary of the observed deviation or compliance issue"),
             "regulatoryRiskLevel" to Schema.enumeration(
                 values = listOf("HIGH", "MODERATE", "LOW"),
-                description = "Severity risk during an FDA/EMA inspection"
+                description = "Severity risk during an FDA/EMA/WHO/CDSCO inspection"
             ),
             "similarCases" to Schema.array(
                 items = Schema.obj(
@@ -76,7 +72,7 @@ class AiComplianceService {
                         "detail" to Schema.string(description = "How that precedent or guideline section relates to this situation")
                     )
                 ),
-                description = "3 to 5 similar FDA 483 cases and ICH/21 CFR guideline sections"
+                description = "3 to 5 similar FDA 483 cases and ICH/WHO/EU/21 CFR guideline sections"
             ),
             "rootCauseAndImpact" to Schema.string(description = "Compliance impact on batch quality, data integrity, and audit readiness"),
             "immediateCapaSteps" to Schema.array(
@@ -120,25 +116,24 @@ class AiComplianceService {
         )
 
     private val qaSystemPrompt =
-        "You are GMPilot, a pharmaceutical cGMP and FDA regulatory compliance AI specialist. " +
-            "Answer questions accurately using FDA Guidance (e.g., Data Integrity Q&A 2018, OOS Guidance, Process Validation), " +
-            "21 CFR Parts 210/211/11, ICH Q7/Q9/Q10, EU Annex 11, and any attached user PDFs. " +
-            "If an answer comes from an attached PDF, cite its exact filename and section/page in 'source' and 'reference'."
+        "You are GMPilot, a senior pharmaceutical cGMP regulatory compliance AI specialist covering US FDA (21 CFR 210/211/11), " +
+            "ICH (Q7/Q8/Q9/Q10/Q11/Q12), WHO TRS, EU GMP & Annex 11, Health Canada, CDSCO Schedule M, and GAMP 5. " +
+            "When relevant excerpts from the user's PDF library are provided, prioritize them and cite the exact PDF filename and page number(s) in 'source' and 'reference'."
 
     private val primaryQaModel by lazy { createModel(PRIMARY_MODEL, qaSchema, 4096, ThinkingLevel.LOW, qaSystemPrompt) }
     private val fallbackQaModel by lazy { createModel(FALLBACK_MODEL, qaSchema, 4096, ThinkingLevel.MINIMAL, qaSystemPrompt) }
 
     private val situationSystemPrompt =
         "You are GMPilot, a senior pharma QA inspection readiness and FDA 483 analyst. " +
-            "Evaluate observed batch record, lab, or manufacturing situations against US FDA Form 483 precedents, " +
-            "ICH guidelines (Q7, Q9, Q10), 21 CFR 211, and attached PDFs."
+            "Evaluate observed batch record, lab, CSV, or manufacturing situations against US FDA Form 483 precedents, " +
+            "ICH, WHO, EU GMP, Health Canada, CDSCO guidelines, and matched excerpts from the user's PDF library."
 
     private val primarySituationModel by lazy { createModel(PRIMARY_MODEL, situationSchema, 4096, ThinkingLevel.LOW, situationSystemPrompt) }
     private val fallbackSituationModel by lazy { createModel(FALLBACK_MODEL, situationSchema, 4096, ThinkingLevel.MINIMAL, situationSystemPrompt) }
 
     private val draftSystemPrompt =
         "You are GMPilot, a pharmaceutical Quality Assurance technical writer. " +
-            "Draft clear, audit-ready cGMP SOPs and validation/CAPA protocols aligned with 21 CFR 211, ALCOA+ data integrity, and ICH Q10."
+            "Draft clear, audit-ready cGMP SOPs and validation/CAPA protocols aligned with 21 CFR 211, ALCOA+ data integrity, ICH Q10, and GAMP."
 
     private val primaryDraftModel by lazy { createModel(PRIMARY_MODEL, draftSchema, 6144, ThinkingLevel.LOW, draftSystemPrompt) }
     private val fallbackDraftModel by lazy { createModel(FALLBACK_MODEL, draftSchema, 6144, ThinkingLevel.MINIMAL, draftSystemPrompt) }
@@ -178,7 +173,7 @@ class AiComplianceService {
     suspend fun answerComplianceQuestion(
         question: String,
         history: List<ComplianceQaMessage>,
-        attachedPdfs: List<AttachedPdfPayload>,
+        pdfGrounding: PdfGroundingContext,
         relevant483s: List<Fda483RecordEntity>
     ): ComplianceQaStructuredAnswer {
         val fdaContext = if (relevant483s.isEmpty()) {
@@ -189,28 +184,34 @@ class AiComplianceService {
             }
         }
 
+        val pdfExcerptsText = if (pdfGrounding.matchedExcerpts.isEmpty()) {
+            "No text matches found across ${pdfGrounding.searchedPdfCount} selected PDFs."
+        } else {
+            pdfGrounding.matchedExcerpts.joinToString("\n\n") { excerpt ->
+                "=== [${excerpt.fileName} | Page ${excerpt.pageNumber}] ===\n${excerpt.text}"
+            }
+        }
+
         val recentTurns = history.takeLast(4).joinToString("\n") {
             val speaker = if (it.isFromUser) "User" else "GMPilot"
             "$speaker: ${it.questionOrText.take(220)}"
         }
 
         val promptContent = content {
-            var totalBytes = 0
-            attachedPdfs.take(2).forEach { pdf ->
-                if (totalBytes + pdf.bytes.size <= 16 * 1024 * 1024) {
-                    totalBytes += pdf.bytes.size
-                    text("Attached User Reference PDF: ${pdf.fileName}")
-                    inlineData(pdf.bytes, "application/pdf")
-                }
+            pdfGrounding.scannedPdfFallbacks.take(1).forEach { (fileName, bytes) ->
+                text("Attached Scanned PDF: $fileName")
+                inlineData(bytes, "application/pdf")
             }
             text(
                 buildString {
                     appendLine("Recent conversation context:")
                     appendLine(recentTurns.ifBlank { "None" })
+                    appendLine("\nMatched Excerpts from User's PDF Library (${pdfGrounding.searchedPdfCount} PDFs searched):")
+                    appendLine(pdfExcerptsText)
                     appendLine("\nRelevant FDA 483 database context:")
                     appendLine(fdaContext)
                     appendLine("\nUser Question: $question")
-                    appendLine("Respond with a concise cGMP answer, exact regulatory reference, practical example, and source citation.")
+                    appendLine("Respond with a concise cGMP answer, exact regulatory reference, practical example, and source citation (include PDF filename & page number when matched above).")
                 }
             )
         }
@@ -226,36 +227,43 @@ class AiComplianceService {
 
         if (jsonString.isBlank()) throw IllegalStateException("AI returned an empty answer.")
         val json = JSONObject(jsonString)
+        val fallbackSource = pdfGrounding.matchedExcerpts.firstOrNull()?.let { "${it.fileName}, Page ${it.pageNumber}" }
+            ?: "Regulatory cGMP Guidance"
         return ComplianceQaStructuredAnswer(
             answer = json.optString("answer", "No response generated."),
             reference = json.optString("reference", "21 CFR Part 211 / ICH Q10"),
             example = json.optString("example", "Maintain contemporaneous ALCOA+ audit trails."),
-            source = json.optString("source", attachedPdfs.firstOrNull()?.fileName ?: "FDA cGMP Guidance")
+            source = json.optString("source", fallbackSource)
         )
     }
 
     suspend fun analyzeObservedSituation(
         situation: String,
         relevant483s: List<Fda483RecordEntity>,
-        attachedPdfs: List<AttachedPdfPayload>
+        pdfGrounding: PdfGroundingContext
     ): SituationAnalysisResult {
         val fdaContext = relevant483s.take(6).joinToString("\n") {
             "- ${it.obsNumber} (${it.year}): ${it.title} [${it.citation}] — ${it.summary}"
         }
 
+        val pdfExcerptsText = if (pdfGrounding.matchedExcerpts.isEmpty()) {
+            "No matching excerpts across ${pdfGrounding.searchedPdfCount} selected PDFs."
+        } else {
+            pdfGrounding.matchedExcerpts.take(6).joinToString("\n\n") { excerpt ->
+                "=== [${excerpt.fileName} | Page ${excerpt.pageNumber}] ===\n${excerpt.text}"
+            }
+        }
+
         val promptContent = content {
-            var totalBytes = 0
-            attachedPdfs.take(1).forEach { pdf ->
-                if (totalBytes + pdf.bytes.size <= 14 * 1024 * 1024) {
-                    totalBytes += pdf.bytes.size
-                    text("Attached User SOP/Guideline PDF: ${pdf.fileName}")
-                    inlineData(pdf.bytes, "application/pdf")
-                }
+            pdfGrounding.scannedPdfFallbacks.take(1).forEach { (fileName, bytes) ->
+                text("Attached Scanned PDF: $fileName")
+                inlineData(bytes, "application/pdf")
             }
             text(
                 "Observed Situation: $situation\n\n" +
+                    "Matched Excerpts from User's PDF Library:\n$pdfExcerptsText\n\n" +
                     "Local FDA 483 Records for comparison:\n$fdaContext\n\n" +
-                    "Identify regulatory risk level, similar FDA 483 / ICH / 21 CFR cases, compliance impact, and immediate CAPA steps."
+                    "Identify regulatory risk level, similar FDA 483 / ICH / WHO / EU / CDSCO / 21 CFR cases, compliance impact, and immediate CAPA steps."
             )
         }
 

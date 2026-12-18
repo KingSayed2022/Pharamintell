@@ -163,6 +163,7 @@ private fun GmPilotApp(auth: FirebaseAuth = Firebase.auth) {
     val draftState by viewModel.draftState.collectAsStateWithLifecycle()
     val lastSyncedLabel by viewModel.lastSyncedLabel.collectAsStateWithLifecycle()
     val isSyncing by viewModel.isSyncing.collectAsStateWithLifecycle()
+    val isImportingPdfs by viewModel.isImportingPdfs.collectAsStateWithLifecycle()
     val statusMessage by viewModel.statusMessage.collectAsStateWithLifecycle()
     val pendingDocumentTopic by viewModel.pendingDocumentTopic.collectAsStateWithLifecycle()
 
@@ -338,8 +339,10 @@ private fun GmPilotApp(auth: FirebaseAuth = Firebase.auth) {
 
                 GmPilotRoute.MY_PDFS -> MyPdfsScreen(
                     pdfs = pdfDocuments,
+                    isImporting = isImportingPdfs,
                     onImportPdfs = viewModel::importPdfs,
                     onTogglePdfForAi = viewModel::togglePdfForAi,
+                    onSetAllPdfsForAi = viewModel::setAllPdfsSelectedForAi,
                     onOpenPdfExternally = viewModel::openPdfExternally,
                     onDeletePdf = viewModel::deletePdf
                 )

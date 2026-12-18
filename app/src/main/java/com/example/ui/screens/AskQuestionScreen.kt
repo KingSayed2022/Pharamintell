@@ -108,7 +108,7 @@ fun AskQuestionScreen(
                             text = if (selectedPdfs.isEmpty()) {
                                 "Grounding: FDA 483s + cGMP Guidelines (0 PDFs attached)"
                             } else {
-                                "Grounding: ${selectedPdfs.size} PDF${if (selectedPdfs.size > 1) "s" else ""} + FDA 483s"
+                                "Grounding: ${selectedPdfs.size} PDF${if (selectedPdfs.size > 1) "s" else ""} (Smart Index) + FDA 483s"
                             },
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.onPrimaryContainer

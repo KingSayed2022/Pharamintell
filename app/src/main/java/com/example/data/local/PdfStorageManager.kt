@@ -9,18 +9,56 @@ import android.graphics.pdf.PdfRenderer
 import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.provider.OpenableColumns
+import android.util.Log
 import androidx.core.content.FileProvider
 import com.example.data.model.DraftedDocumentResult
 import com.example.data.model.Fda483RecordEntity
 import com.example.data.model.PdfDocumentEntity
+import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
+import com.tom_roush.pdfbox.pdmodel.PDDocument
+import com.tom_roush.pdfbox.text.PDFTextStripper
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.File
+
+data class PdfPageExcerpt(
+    val fileName: String,
+    val pageNumber: Int,
+    val text: String,
+    val score: Int
+)
+
+data class PdfGroundingContext(
+    val searchedPdfCount: Int,
+    val matchedExcerpts: List<PdfPageExcerpt>,
+    val scannedPdfFallbacks: List<Pair<String, ByteArray>>
+)
 
 class PdfStorageManager(private val context: Context) {
 
     private val pdfDir: File
         get() = File(context.filesDir, "pdfs").apply { mkdirs() }
+
+    private val indexDir: File
+        get() = File(context.filesDir, "pdf_index").apply { mkdirs() }
+
+    @Volatile
+    private var pdfBoxInitialized = false
+    private val pdfBoxInitMutex = Mutex()
+
+    private suspend fun ensurePdfBoxInitialized() {
+        if (pdfBoxInitialized) return
+        pdfBoxInitMutex.withLock {
+            if (!pdfBoxInitialized) {
+                PDFBoxResourceLoader.init(context.applicationContext)
+                pdfBoxInitialized = true
+            }
+        }
+    }
 
     suspend fun importPdfFromUri(uri: Uri): Result<PdfDocumentEntity> = withContext(Dispatchers.IO) {
         try {
@@ -47,6 +85,9 @@ class PdfStorageManager(private val context: Context) {
                 "Device / Drive"
             }
 
+            // Pre-build on-device text index immediately so future Q&A queries run in milliseconds.
+            ensureIndexCached(targetFile)
+
             val title = displayName.removeSuffix(".pdf").removeSuffix(".PDF")
             Result.success(
                 PdfDocumentEntity(
@@ -64,21 +105,178 @@ class PdfStorageManager(private val context: Context) {
         }
     }
 
-    suspend fun readPdfBytesForAi(doc: PdfDocumentEntity, maxBytes: Int = 18 * 1024 * 1024): ByteArray? =
-        withContext(Dispatchers.IO) {
-            val file = File(doc.localPath)
-            if (!file.exists() || file.length() > maxBytes) return@withContext null
-            try {
-                file.readBytes()
-            } catch (_: Exception) {
-                null
+    suspend fun buildSmartGroundingContext(
+        selectedDocs: List<PdfDocumentEntity>,
+        query: String
+    ): PdfGroundingContext = withContext(Dispatchers.IO) {
+        if (selectedDocs.isEmpty()) {
+            return@withContext PdfGroundingContext(0, emptyList(), emptyList())
+        }
+
+        val tokens = tokenizeQuery(query)
+        val rawQueryLower = query.trim().lowercase()
+        val allScoredPages = mutableListOf<PdfPageExcerpt>()
+        val scannedFallbacks = mutableListOf<Pair<String, ByteArray>>()
+
+        for (doc in selectedDocs) {
+            val pdfFile = File(doc.localPath)
+            if (!pdfFile.exists()) continue
+
+            val pages = loadOrBuildPageIndex(pdfFile)
+            val totalExtractedChars = pages.sumOf { it.second.length }
+
+            if (totalExtractedChars < 80) {
+                // Likely a scanned image-only PDF: keep binary fallback only for <= 8 MB scanned docs.
+                if (scannedFallbacks.isEmpty() && pdfFile.length() <= 8L * 1024L * 1024L) {
+                    runCatching { pdfFile.readBytes() }.getOrNull()?.let { bytes ->
+                        scannedFallbacks.add(doc.fileName to bytes)
+                    }
+                }
+                continue
+            }
+
+            val fileTitleLower = "${doc.fileName} ${doc.title}".lowercase()
+            val fileBonus = tokens.count { it in fileTitleLower } * 12
+
+            for ((pageNum, pageText) in pages) {
+                if (pageText.isBlank()) continue
+                val pageLower = pageText.lowercase()
+
+                var distinctHits = 0
+                var frequencyHits = 0
+                for (token in tokens) {
+                    if (token in pageLower) {
+                        distinctHits++
+                        // Count up to 4 occurrences per page to reward focused sections without letting TOC pages dominate.
+                        var idx = pageLower.indexOf(token)
+                        var count = 0
+                        while (idx >= 0 && count < 4) {
+                            count++
+                            idx = pageLower.indexOf(token, idx + token.length)
+                        }
+                        frequencyHits += count
+                    }
+                }
+
+                val phraseBonus = if (rawQueryLower.length >= 6 && rawQueryLower in pageLower) 15 else 0
+                val score = (distinctHits * 10) + (frequencyHits * 2) + fileBonus + phraseBonus
+                if (score > 0 || tokens.isEmpty()) {
+                    allScoredPages.add(
+                        PdfPageExcerpt(
+                            fileName = doc.fileName,
+                            pageNumber = pageNum,
+                            text = pageText.take(2400),
+                            score = score
+                        )
+                    )
+                }
             }
         }
+
+        // Balance diversity across many PDFs (max 4 pages per PDF, max 10 excerpts total, max ~18k chars).
+        val sorted = allScoredPages.sortedByDescending { it.score }
+        val perDocCounts = mutableMapOf<String, Int>()
+        val chosen = mutableListOf<PdfPageExcerpt>()
+        var charBudget = 0
+
+        for (excerpt in sorted) {
+            val docCount = perDocCounts[excerpt.fileName] ?: 0
+            if (docCount >= 4) continue
+            if (chosen.size >= 10 || charBudget + excerpt.text.length > 18_500) break
+            chosen.add(excerpt)
+            perDocCounts[excerpt.fileName] = docCount + 1
+            charBudget += excerpt.text.length
+        }
+
+        PdfGroundingContext(
+            searchedPdfCount = selectedDocs.size,
+            matchedExcerpts = chosen,
+            scannedPdfFallbacks = scannedFallbacks
+        )
+    }
+
+    private suspend fun loadOrBuildPageIndex(pdfFile: File): List<Pair<Int, String>> {
+        val indexFile = indexFileFor(pdfFile)
+        if (indexFile.exists() && indexFile.length() > 0L) {
+            val cached = runCatching { readIndexFile(indexFile) }.getOrNull()
+            if (cached != null) return cached
+        }
+        return ensureIndexCached(pdfFile)
+    }
+
+    private suspend fun ensureIndexCached(pdfFile: File): List<Pair<Int, String>> {
+        val indexFile = indexFileFor(pdfFile)
+        val extracted = mutableListOf<Pair<Int, String>>()
+        try {
+            ensurePdfBoxInitialized()
+            PDDocument.load(pdfFile).use { pdDoc ->
+                val totalPages = pdDoc.numberOfPages
+                val stripper = PDFTextStripper()
+                for (page in 1..totalPages) {
+                    stripper.startPage = page
+                    stripper.endPage = page
+                    val raw = runCatching { stripper.getText(pdDoc) }.getOrDefault("")
+                    val normalized = raw
+                        .replace(Regex("[ \\t]+"), " ")
+                        .replace(Regex("\\n{3,}"), "\n\n")
+                        .trim()
+                    if (normalized.isNotEmpty()) {
+                        extracted.add(page to normalized)
+                    }
+                }
+            }
+            writeIndexFile(indexFile, extracted)
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to extract text index for ${pdfFile.name}", e)
+        }
+        return extracted
+    }
+
+    private fun indexFileFor(pdfFile: File): File = File(indexDir, "${pdfFile.name}.idx.json")
+
+    private fun writeIndexFile(file: File, pages: List<Pair<Int, String>>) {
+        val array = JSONArray()
+        pages.forEach { (pageNum, text) ->
+            array.put(
+                JSONObject().apply {
+                    put("p", pageNum)
+                    put("t", text)
+                }
+            )
+        }
+        file.writeText(array.toString(), Charsets.UTF_8)
+    }
+
+    private fun readIndexFile(file: File): List<Pair<Int, String>> {
+        val array = JSONArray(file.readText(Charsets.UTF_8))
+        return (0 until array.length()).mapNotNull { idx ->
+            val obj = array.optJSONObject(idx) ?: return@mapNotNull null
+            val page = obj.optInt("p", idx + 1)
+            val text = obj.optString("t", "")
+            if (text.isNotBlank()) page to text else null
+        }
+    }
+
+    private fun tokenizeQuery(query: String): List<String> {
+        val stopWords = setOf(
+            "what", "are", "the", "is", "in", "of", "for", "and", "or", "to", "a", "an",
+            "with", "about", "tell", "me", "explain", "how", "when", "why", "which", "on",
+            "by", "from", "this", "that", "these", "those", "should", "must", "can", "into"
+        )
+        return query.lowercase()
+            .split(Regex("[^a-z0-9]+"))
+            .filter { it.length >= 2 && it !in stopWords }
+            .distinct()
+    }
 
     fun deleteLocalFile(localPath: String) {
         runCatching {
             val file = File(localPath)
-            if (file.exists()) file.delete()
+            if (file.exists()) {
+                val idx = indexFileFor(file)
+                if (idx.exists()) idx.delete()
+                file.delete()
+            }
         }
     }
 
@@ -128,6 +326,10 @@ class PdfStorageManager(private val context: Context) {
         } catch (_: Exception) {
             null
         }
+    }
+
+    private companion object {
+        const val TAG = "PdfStorageManager"
     }
 }
 

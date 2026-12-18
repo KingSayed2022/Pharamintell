@@ -21,21 +21,30 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.OpenInNew
 import androidx.compose.material.icons.filled.PictureAsPdf
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
@@ -49,12 +58,24 @@ import com.example.ui.theme.CautionAmberContainer
 @Composable
 fun MyPdfsScreen(
     pdfs: List<PdfDocumentEntity>,
+    isImporting: Boolean,
     onImportPdfs: (List<Uri>) -> Unit,
     onTogglePdfForAi: (PdfDocumentEntity) -> Unit,
+    onSetAllPdfsForAi: (Boolean) -> Unit,
     onOpenPdfExternally: (PdfDocumentEntity) -> Unit,
     onDeletePdf: (PdfDocumentEntity) -> Unit,
     modifier: Modifier = Modifier
 ) {
+    var filterQuery by remember { mutableStateOf("") }
+
+    val filteredPdfs = remember(pdfs, filterQuery) {
+        val q = filterQuery.trim()
+        if (q.isEmpty()) pdfs
+        else pdfs.filter {
+            it.fileName.contains(q, ignoreCase = true) || it.title.contains(q, ignoreCase = true)
+        }
+    }
+
     val pdfPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenMultipleDocuments()
     ) { uris ->
@@ -101,11 +122,11 @@ fun MyPdfsScreen(
                         }
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "Offline PDF Library",
+                                text = "Regulatory PDF Library",
                                 style = MaterialTheme.typography.titleMedium
                             )
                             Text(
-                                text = "Select SOPs, FDA guidelines, or ICH PDFs from your phone or Google Drive. Stored offline inside private app storage.",
+                                text = "Import ICH, WHO, EU, Canada, CDSCO, GAMP, or SOP PDFs from Phone or Drive. GMPilot indexes every page offline for fast citations.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -114,30 +135,84 @@ fun MyPdfsScreen(
 
                     Button(
                         onClick = { pdfPickerLauncher.launch(arrayOf("application/pdf")) },
+                        enabled = !isImporting,
                         shape = RoundedCornerShape(14.dp),
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(48.dp)
                             .testTag("add_pdf_button")
                     ) {
-                        Icon(
-                            imageVector = Icons.Filled.Add,
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text("Add PDF (Phone or Drive)")
+                        if (isImporting) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(18.dp),
+                                color = MaterialTheme.colorScheme.onPrimary,
+                                strokeWidth = 2.dp
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("Importing & Indexing PDFs...")
+                        } else {
+                            Icon(
+                                imageVector = Icons.Filled.Add,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("Add PDFs (Phone or Drive)")
+                        }
                     }
                 }
             }
 
-            Text(
-                text = "Saved PDFs (${pdfs.size}) • ${pdfs.count { it.selectedForAi }} active for AI grounding",
-                style = MaterialTheme.typography.titleSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
+            if (pdfs.size > 3) {
+                OutlinedTextField(
+                    value = filterQuery,
+                    onValueChange = { filterQuery = it.take(60) },
+                    placeholder = { Text("Filter ICH, WHO, EU, Canada, CDSCO...") },
+                    leadingIcon = { Icon(imageVector = Icons.Filled.Search, contentDescription = null) },
+                    trailingIcon = {
+                        if (filterQuery.isNotEmpty()) {
+                            IconButton(onClick = { filterQuery = "" }) {
+                                Icon(imageVector = Icons.Filled.Close, contentDescription = "Clear filter")
+                            }
+                        }
+                    },
+                    singleLine = true,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("pdf_filter_input")
+                )
+            }
 
-            if (pdfs.isEmpty()) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Saved (${pdfs.size}) • ${pdfs.count { it.selectedForAi }} active for AI",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                if (pdfs.isNotEmpty()) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        TextButton(
+                            onClick = { onSetAllPdfsForAi(true) },
+                            modifier = Modifier.testTag("pdfs_enable_all_button")
+                        ) {
+                            Text("All On")
+                        }
+                        TextButton(
+                            onClick = { onSetAllPdfsForAi(false) },
+                            modifier = Modifier.testTag("pdfs_disable_all_button")
+                        ) {
+                            Text("All Off")
+                        }
+                    }
+                }
+            }
+
+            if (filteredPdfs.isEmpty()) {
                 Card(
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(18.dp),
@@ -157,11 +232,15 @@ fun MyPdfsScreen(
                             modifier = Modifier.size(40.dp)
                         )
                         Text(
-                            text = "No PDFs added yet",
+                            text = if (pdfs.isEmpty()) "No PDFs added yet" else "No matching PDFs",
                             style = MaterialTheme.typography.titleMedium
                         )
                         Text(
-                            text = "Tap Add PDF above to import FDA guidance, ICH Q7, or internal SOPs from your device or Google Drive.",
+                            text = if (pdfs.isEmpty()) {
+                                "Tap Add PDFs above to select multiple guidelines (ICH, WHO, EU, Health Canada, CDSCO, SOPs) at once from your device or Google Drive."
+                            } else {
+                                "Clear the filter to see all saved guidelines."
+                            },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -173,7 +252,7 @@ fun MyPdfsScreen(
                     contentPadding = PaddingValues(bottom = 8.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    items(pdfs, key = { it.id }) { doc ->
+                    items(filteredPdfs, key = { it.id }) { doc ->
                         Card(
                             modifier = Modifier.fillMaxWidth(),
                             shape = RoundedCornerShape(16.dp),
