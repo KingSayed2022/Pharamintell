@@ -36,6 +36,17 @@ data class DriveSyncState(
     val lastError: String? = null
 )
 
+data class WarningLettersSyncState(
+    val weeklyEnabled: Boolean = true,
+    val pharmaOnly: Boolean = true,
+    val isSyncing: Boolean = false,
+    val progressText: String = "",
+    val lastSyncTimeMillis: Long = 0L,
+    val lastSyncLabel: String = "Not synced with FDA.gov yet",
+    val trackedLetterCount: Int = 0,
+    val lastError: String? = null
+)
+
 class DriveSyncPreferences(context: Context) {
 
     private val prefs = context.applicationContext.getSharedPreferences(
@@ -191,6 +202,60 @@ class DriveSyncPreferences(context: Context) {
         prefs.edit().putString(KEY_TRACKED_483S, root.toString()).apply()
     }
 
+    fun isWarningLettersWeeklyEnabled(): Boolean = prefs.getBoolean(KEY_WL_WEEKLY_ENABLED, true)
+
+    fun setWarningLettersWeeklyEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_WL_WEEKLY_ENABLED, enabled).apply()
+    }
+
+    fun isWarningLettersPharmaOnly(): Boolean = prefs.getBoolean(KEY_WL_PHARMA_ONLY, true)
+
+    fun setWarningLettersPharmaOnly(pharmaOnly: Boolean) {
+        prefs.edit().putBoolean(KEY_WL_PHARMA_ONLY, pharmaOnly).apply()
+    }
+
+    fun getLastWarningSyncTimeMillis(): Long = prefs.getLong(KEY_WL_LAST_MILLIS, 0L)
+
+    fun loadTrackedWarningLetterUrls(): Set<String> {
+        val raw = prefs.getString(KEY_WL_TRACKED_URLS, null).orEmpty()
+        if (raw.isBlank()) return emptySet()
+        return raw.split("\n").map { it.trim() }.filter { it.isNotEmpty() }.toSet()
+    }
+
+    fun saveTrackedWarningLetterUrls(urls: Set<String>) {
+        // Keep newest 500 URLs so SharedPreferences stays compact.
+        val bounded = urls.toList().takeLast(500).joinToString("\n")
+        prefs.edit().putString(KEY_WL_TRACKED_URLS, bounded).apply()
+    }
+
+    fun saveWarningSyncSnapshot(
+        label: String,
+        timestampMillis: Long,
+        error: String?
+    ) {
+        prefs.edit()
+            .putString(KEY_WL_LAST_LABEL, label)
+            .putLong(KEY_WL_LAST_MILLIS, timestampMillis)
+            .putString(KEY_WL_LAST_ERROR, error)
+            .apply()
+    }
+
+    fun loadWarningLettersState(
+        isSyncing: Boolean = false,
+        progressText: String = ""
+    ): WarningLettersSyncState = WarningLettersSyncState(
+        weeklyEnabled = isWarningLettersWeeklyEnabled(),
+        pharmaOnly = isWarningLettersPharmaOnly(),
+        isSyncing = isSyncing,
+        progressText = progressText,
+        lastSyncTimeMillis = getLastWarningSyncTimeMillis(),
+        lastSyncLabel = prefs.getString(KEY_WL_LAST_LABEL, null)
+            ?.takeIf { it.isNotBlank() }
+            ?: "Not synced with FDA.gov yet",
+        trackedLetterCount = loadTrackedWarningLetterUrls().size,
+        lastError = prefs.getString(KEY_WL_LAST_ERROR, null)?.takeIf { it.isNotBlank() }
+    )
+
     companion object {
         const val DEFAULT_ROOT_FOLDER_ID = "1yGgqOLCpSxUGL4W6AbF17x1P36wEG5bL"
         private val DRIVE_ID_REGEX = Regex("^[A-Za-z0-9_-]{8,120}$")
@@ -217,5 +282,11 @@ class DriveSyncPreferences(context: Context) {
         private const val KEY_LAST_ERROR = "last_error"
         private const val KEY_TRACKED_GUIDELINES = "tracked_guidelines"
         private const val KEY_TRACKED_483S = "tracked_483_pdfs"
+        private const val KEY_WL_WEEKLY_ENABLED = "wl_weekly_enabled"
+        private const val KEY_WL_PHARMA_ONLY = "wl_pharma_only"
+        private const val KEY_WL_LAST_MILLIS = "wl_last_millis"
+        private const val KEY_WL_LAST_LABEL = "wl_last_label"
+        private const val KEY_WL_LAST_ERROR = "wl_last_error"
+        private const val KEY_WL_TRACKED_URLS = "wl_tracked_urls"
     }
 }

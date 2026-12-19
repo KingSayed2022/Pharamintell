@@ -100,6 +100,49 @@ class AiComplianceService {
         )
     )
 
+    private val fda483ExtractSchema = Schema.obj(
+        properties = mapOf(
+            "observations" to Schema.array(
+                items = Schema.obj(
+                    properties = mapOf(
+                        "observationNumber" to Schema.string(description = "Clean observation number like 1, 2, 3"),
+                        "auditorNames" to Schema.string(description = "Semicolon-separated FDA investigator full names"),
+                        "citationTitle" to Schema.string(description = "Exact verbatim FDA regulatory citation sentence opening the observation"),
+                        "year" to Schema.integer(description = "4-digit inspection year"),
+                        "inspectionDates" to Schema.string(description = "Date range like 5/6/2026 - 5/15/2026"),
+                        "firmName" to Schema.string(description = "Full legal firm/company name"),
+                        "feiNumber" to Schema.string(description = "7-10 digit FEI number"),
+                        "keyReferences" to Schema.string(description = "Semicolon-separated Protocols, SOPs, Equipment IDs, Complaint Nos, Line/Block"),
+                        "summaryOfSpecificFindings" to Schema.string(description = "Concise factual findings formatted as A) ... B) ... C) ..."),
+                        "category" to Schema.string(description = "Domain / Subcategory label"),
+                        "cfrCitation" to Schema.string(description = "21 CFR citation tag if stated or clear"),
+                        "status" to Schema.string(description = "Always Open - Response Draft Pending")
+                    )
+                ),
+                description = "All Form FDA 483 observations extracted from the PDF"
+            )
+        )
+    )
+
+    private val warningLetterExtractSchema = Schema.obj(
+        properties = mapOf(
+            "observations" to Schema.array(
+                items = Schema.obj(
+                    properties = mapOf(
+                        "obsNumber" to Schema.string(description = "Clean sequential number like 1, 2, 3"),
+                        "feiNumber" to Schema.string(description = "7-10 digit FEI number if stated, else empty string"),
+                        "subjectCitation" to Schema.string(description = "Main violation heading or 21 CFR citation title"),
+                        "keyReferences" to Schema.string(description = "Semicolon-separated 21 CFR clauses, SOPs, batches, equipment IDs, or product names"),
+                        "summaryOfViolations" to Schema.string(description = "Concise factual violation summary formatted as A) ... B) ..."),
+                        "category" to Schema.string(description = "Domain / Subcategory label such as CGMP / Quality Control or Data Integrity"),
+                        "status" to Schema.string(description = "Usually Open - Warning Letter Issued")
+                    )
+                ),
+                description = "All numbered violations/observations from the FDA Warning Letter"
+            )
+        )
+    )
+
     private fun jsonConfig(schema: Schema, maxTokens: Int, level: ThinkingLevel) = generationConfig {
         responseMimeType = "application/json"
         responseSchema = schema
@@ -138,6 +181,20 @@ class AiComplianceService {
 
     private val primaryDraftModel by lazy { createModel(PRIMARY_MODEL, draftSchema, 8192, ThinkingLevel.LOW, draftSystemPrompt) }
     private val fallbackDraftModel by lazy { createModel(FALLBACK_MODEL, draftSchema, 8192, ThinkingLevel.MINIMAL, draftSystemPrompt) }
+
+    private val primary483Model by lazy {
+        createModel(PRIMARY_MODEL, fda483ExtractSchema, 8192, ThinkingLevel.LOW, Fda483PdfParser.AI_EXTRACTION_SYSTEM_PROMPT)
+    }
+    private val fallback483Model by lazy {
+        createModel(FALLBACK_MODEL, fda483ExtractSchema, 8192, ThinkingLevel.MINIMAL, Fda483PdfParser.AI_EXTRACTION_SYSTEM_PROMPT)
+    }
+
+    private val primaryWarningModel by lazy {
+        createModel(PRIMARY_MODEL, warningLetterExtractSchema, 8192, ThinkingLevel.LOW, FdaWarningLettersService.AI_SYSTEM_PROMPT)
+    }
+    private val fallbackWarningModel by lazy {
+        createModel(FALLBACK_MODEL, warningLetterExtractSchema, 8192, ThinkingLevel.MINIMAL, FdaWarningLettersService.AI_SYSTEM_PROMPT)
+    }
 
     private fun isTransientAiFailure(e: Exception): Boolean {
         if (e is RequestTimeoutException || e is QuotaExceededException) return true
@@ -393,5 +450,44 @@ class AiComplianceService {
             sections = sections,
             rawText = rawText
         )
+    }
+
+    suspend fun extractStructured483Observations(
+        rawText: String,
+        sourceFileName: String,
+        driveFileId: String
+    ): List<Parsed483Observation> {
+        val prompt = Fda483PdfParser.buildAiUserPrompt(rawText, sourceFileName)
+        val jsonString = runWithFallback(primary483Model, fallback483Model) { model ->
+            val buffer = StringBuilder()
+            model.generateContentStream(prompt).collect { chunk ->
+                val delta = chunk.text
+                if (!delta.isNullOrEmpty()) buffer.append(delta)
+            }
+            buffer.toString()
+        }
+        if (jsonString.isBlank()) return emptyList()
+        val json = parseJsonSafely(jsonString, "Fda483AiExtract")
+        val arr = json.optJSONArray("observations") ?: return emptyList()
+        return Fda483PdfParser.parseFromAiJsonArray(arr, sourceFileName, driveFileId)
+    }
+
+    suspend fun extractStructuredWarningLetters(
+        letter: WarningLetterIndexItem,
+        rawText: String
+    ): List<ParsedWarningLetterObservation> {
+        val prompt = FdaWarningLettersService.buildAiUserPrompt(letter, rawText)
+        val jsonString = runWithFallback(primaryWarningModel, fallbackWarningModel) { model ->
+            val buffer = StringBuilder()
+            model.generateContentStream(prompt).collect { chunk ->
+                val delta = chunk.text
+                if (!delta.isNullOrEmpty()) buffer.append(delta)
+            }
+            buffer.toString()
+        }
+        if (jsonString.isBlank()) return emptyList()
+        val json = parseJsonSafely(jsonString, "WarningLetterAiExtract")
+        val arr = json.optJSONArray("observations") ?: return emptyList()
+        return FdaWarningLettersService.parseFromAiJsonArray(arr, letter)
     }
 }

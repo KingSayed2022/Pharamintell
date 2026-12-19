@@ -334,6 +334,63 @@ class OpenRouterService(
         )
     }
 
+    suspend fun extractStructured483Observations(
+        apiKey: String,
+        preferredModelId: String,
+        autoSwitch: Boolean,
+        cachedModels: List<OpenRouterModelInfo>,
+        rawText: String,
+        sourceFileName: String,
+        driveFileId: String
+    ): OpenRouterOutcome<List<Parsed483Observation>> {
+        val userPrompt = Fda483PdfParser.buildAiUserPrompt(rawText, sourceFileName)
+        val (raw, modelUsed) = callWithAutoSwitch(
+            apiKey = apiKey,
+            preferredModelId = preferredModelId,
+            autoSwitch = autoSwitch,
+            cachedModels = cachedModels,
+            systemPrompt = Fda483PdfParser.AI_EXTRACTION_SYSTEM_PROMPT,
+            userPrompt = userPrompt,
+            maxTokens = 3200
+        )
+        val json = extractJsonObject(raw)
+        val arr = json?.optJSONArray("observations")
+        val parsed = if (arr != null) {
+            Fda483PdfParser.parseFromAiJsonArray(arr, sourceFileName, driveFileId)
+        } else {
+            emptyList()
+        }
+        return OpenRouterOutcome(parsed, modelUsed)
+    }
+
+    suspend fun extractStructuredWarningLetters(
+        apiKey: String,
+        preferredModelId: String,
+        autoSwitch: Boolean,
+        cachedModels: List<OpenRouterModelInfo>,
+        letter: WarningLetterIndexItem,
+        rawText: String
+    ): OpenRouterOutcome<List<ParsedWarningLetterObservation>> {
+        val userPrompt = FdaWarningLettersService.buildAiUserPrompt(letter, rawText)
+        val (raw, modelUsed) = callWithAutoSwitch(
+            apiKey = apiKey,
+            preferredModelId = preferredModelId,
+            autoSwitch = autoSwitch,
+            cachedModels = cachedModels,
+            systemPrompt = FdaWarningLettersService.AI_SYSTEM_PROMPT,
+            userPrompt = userPrompt,
+            maxTokens = 3000
+        )
+        val json = extractJsonObject(raw)
+        val arr = json?.optJSONArray("observations")
+        val parsed = if (arr != null) {
+            FdaWarningLettersService.parseFromAiJsonArray(arr, letter)
+        } else {
+            emptyList()
+        }
+        return OpenRouterOutcome(parsed, modelUsed)
+    }
+
     private suspend fun callWithAutoSwitch(
         apiKey: String,
         preferredModelId: String,

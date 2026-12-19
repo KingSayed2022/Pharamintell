@@ -12,6 +12,7 @@ import com.example.data.local.DriveSyncState
 import com.example.data.local.OpenRouterPreferences
 import com.example.data.local.PdfGroundingContext
 import com.example.data.local.PdfStorageManager
+import com.example.data.local.WarningLettersSyncState
 import com.example.data.model.AiProviderMode
 import com.example.data.model.ComplianceHistoryEntity
 import com.example.data.model.ComplianceQaMessage
@@ -24,6 +25,7 @@ import com.example.data.model.SituationAnalysisResult
 import com.example.data.repository.AiComplianceService
 import com.example.data.repository.ComplianceRepository
 import com.example.data.repository.DriveAutoSyncCoordinator
+import com.example.data.repository.FdaWarningLettersService
 import com.example.data.repository.GoogleApiHttpException
 import com.example.data.repository.OfflineComplianceEngine
 import com.example.data.repository.OpenRouterService
@@ -55,7 +57,9 @@ class GmPilotViewModel(
     private val openRouterPrefs: OpenRouterPreferences,
     private val drivePrefs: DriveSyncPreferences,
     private val driveCoordinator: DriveAutoSyncCoordinator,
+    private val warningLettersService: FdaWarningLettersService,
     private val onScheduleDriveWorker: (Boolean) -> Unit = {},
+    private val onScheduleWarningWorker: (Boolean) -> Unit = {},
     private val onClearDriveToken: suspend (String) -> Unit = {},
     private val openRouterService: OpenRouterService = OpenRouterService()
 ) : ViewModel() {
@@ -120,6 +124,9 @@ class GmPilotViewModel(
 
     private val _driveSyncState = MutableStateFlow(drivePrefs.loadState())
     val driveSyncState: StateFlow<DriveSyncState> = _driveSyncState.asStateFlow()
+
+    private val _warningLettersState = MutableStateFlow(drivePrefs.loadWarningLettersState())
+    val warningLettersState: StateFlow<WarningLettersSyncState> = _warningLettersState.asStateFlow()
 
     private var lastQuestionText: String = ""
     private var lastSituationText: String = ""
@@ -534,6 +541,7 @@ class GmPilotViewModel(
                 onSuccess = { summary ->
                     _driveSyncState.value = summary.updatedState
                     onScheduleDriveWorker(summary.updatedState.autoSyncEnabled)
+                    onScheduleWarningWorker(_warningLettersState.value.weeklyEnabled && summary.updatedState.isConnected)
                     if (!silent || summary.newOrUpdatedGuidelines > 0 || summary.newSheetRowsAppended > 0) {
                         _statusMessage.value = summary.warningMessage
                             ?: "Drive synced: +${summary.newOrUpdatedGuidelines} guideline(s), +${summary.newSheetRowsAppended} 483 row(s) added to US FDA Bank."
@@ -546,6 +554,80 @@ class GmPilotViewModel(
                     _driveSyncState.value = drivePrefs.loadState()
                     if (!silent) {
                         _statusMessage.value = AppErrorLogger.formatUserError(error, "Google Drive sync failed.")
+                    }
+                }
+            )
+        }
+    }
+
+    fun setWarningLettersWeeklyEnabled(enabled: Boolean) {
+        drivePrefs.setWarningLettersWeeklyEnabled(enabled)
+        _warningLettersState.value = drivePrefs.loadWarningLettersState(
+            isSyncing = _warningLettersState.value.isSyncing,
+            progressText = _warningLettersState.value.progressText
+        )
+        onScheduleWarningWorker(enabled && _driveSyncState.value.isConnected)
+        _statusMessage.value = if (enabled) {
+            "Weekly FDA Warning Letters sync ON (every 7 days)."
+        } else {
+            "Weekly FDA Warning Letters sync OFF."
+        }
+    }
+
+    fun setWarningLettersPharmaOnly(pharmaOnly: Boolean) {
+        drivePrefs.setWarningLettersPharmaOnly(pharmaOnly)
+        _warningLettersState.value = drivePrefs.loadWarningLettersState(
+            isSyncing = _warningLettersState.value.isSyncing,
+            progressText = _warningLettersState.value.progressText
+        )
+        _statusMessage.value = if (pharmaOnly) {
+            "Warning Letters filter: Pharma / CDER / CGMP only."
+        } else {
+            "Warning Letters filter: All FDA offices."
+        }
+    }
+
+    fun shouldAutoSyncWarningLettersNow(): Boolean {
+        val wl = _warningLettersState.value
+        val drive = _driveSyncState.value
+        if (!wl.weeklyEnabled || !drive.isConnected || drive.linkedBankSheetId.isNullOrBlank() || wl.isSyncing) {
+            return false
+        }
+        val sevenDaysMs = 7L * 24L * 60L * 60L * 1000L
+        return (System.currentTimeMillis() - wl.lastSyncTimeMillis) >= sevenDaysMs
+    }
+
+    fun runWarningLettersSyncWithToken(accessToken: String, silent: Boolean = false) {
+        if (_warningLettersState.value.isSyncing) return
+        viewModelScope.launch {
+            _warningLettersState.value = _warningLettersState.value.copy(
+                isSyncing = true,
+                progressText = "Connecting to FDA.gov...",
+                lastError = null
+            )
+            val result = warningLettersService.syncToGoogleSheet(accessToken) { step ->
+                _warningLettersState.value = _warningLettersState.value.copy(progressText = step)
+            }
+            result.fold(
+                onSuccess = { summary ->
+                    _warningLettersState.value = summary.updatedState
+                    onScheduleWarningWorker(summary.updatedState.weeklyEnabled && _driveSyncState.value.isConnected)
+                    if (!silent || summary.rowsAppended > 0) {
+                        _statusMessage.value = summary.warningMessage
+                            ?: if (summary.newLettersProcessed == 0) {
+                                "FDA Warning Letters are up to date (checked ${summary.lettersChecked})."
+                            } else {
+                                "Warning Letters synced: +${summary.newLettersProcessed} letter(s), +${summary.rowsAppended} row(s) added to '${FdaWarningLettersService.TAB_TITLE}'."
+                            }
+                    }
+                },
+                onFailure = { error ->
+                    if (error is GoogleApiHttpException && error.code == 401) {
+                        onClearDriveToken(accessToken)
+                    }
+                    _warningLettersState.value = drivePrefs.loadWarningLettersState()
+                    if (!silent) {
+                        _statusMessage.value = AppErrorLogger.formatUserError(error, "FDA Warning Letters sync failed.")
                     }
                 }
             )

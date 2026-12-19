@@ -194,11 +194,60 @@ class GoogleDriveSheetsService(
                 ?: "Sheet1"
         }
 
+    suspend fun ensureTabExists(
+        accessToken: String,
+        spreadsheetId: String,
+        desiredTitle: String
+    ): String = withContext(Dispatchers.IO) {
+        val safeId = validateDriveId(spreadsheetId)
+        val fields = URLEncoder.encode("sheets.properties.title", "UTF-8")
+        val getUrl = "$SHEETS_API_BASE/spreadsheets/$safeId?fields=$fields"
+        val getReq = Request.Builder()
+            .url(getUrl)
+            .get()
+            .header("Authorization", "Bearer $accessToken")
+            .build()
+        val body = executeForBody(getReq, accessToken)
+        val sheets = JSONObject(body).optJSONArray("sheets") ?: JSONArray()
+        for (i in 0 until sheets.length()) {
+            val title = sheets.optJSONObject(i)
+                ?.optJSONObject("properties")
+                ?.optString("title")
+                .orEmpty()
+            if (title.equals(desiredTitle, ignoreCase = true)) {
+                return@withContext title
+            }
+        }
+
+        val addSheetBody = JSONObject()
+            .put(
+                "requests",
+                JSONArray().put(
+                    JSONObject().put(
+                        "addSheet",
+                        JSONObject().put(
+                            "properties",
+                            JSONObject().put("title", desiredTitle)
+                        )
+                    )
+                )
+            )
+            .toString()
+        val postUrl = "$SHEETS_API_BASE/spreadsheets/$safeId:batchUpdate"
+        val postReq = Request.Builder()
+            .url(postUrl)
+            .post(addSheetBody.toRequestBody(JSON_MEDIA_TYPE))
+            .header("Authorization", "Bearer $accessToken")
+            .build()
+        executeForBody(postReq, accessToken)
+        desiredTitle
+    }
+
     suspend fun readSheetRows(
         accessToken: String,
         spreadsheetId: String,
         sheetTitle: String,
-        rangeCols: String = "A:I"
+        rangeCols: String = "A:Z"
     ): List<List<String>> = withContext(Dispatchers.IO) {
         val safeId = validateDriveId(spreadsheetId)
         val encodedRange = URLEncoder.encode("${escapeSheetName(sheetTitle)}!$rangeCols", "UTF-8")
@@ -225,7 +274,8 @@ class GoogleDriveSheetsService(
         headers: List<String>
     ) = withContext(Dispatchers.IO) {
         val safeId = validateDriveId(spreadsheetId)
-        val encodedRange = URLEncoder.encode("${escapeSheetName(sheetTitle)}!A1:I1", "UTF-8")
+        val endCol = toColumnLetter(headers.size.coerceAtLeast(1))
+        val encodedRange = URLEncoder.encode("${escapeSheetName(sheetTitle)}!A1:${endCol}1", "UTF-8")
         val url = "$SHEETS_API_BASE/spreadsheets/$safeId/values/$encodedRange?valueInputOption=RAW"
         val row = JSONArray().apply { headers.forEach { put(it) } }
         val payload = JSONObject().put("values", JSONArray().put(row)).toString()
@@ -241,11 +291,14 @@ class GoogleDriveSheetsService(
         accessToken: String,
         spreadsheetId: String,
         sheetTitle: String,
-        rows: List<List<String>>
+        rows: List<List<String>>,
+        columnCount: Int = 9
     ) = withContext(Dispatchers.IO) {
         if (rows.isEmpty()) return@withContext
         val safeId = validateDriveId(spreadsheetId)
-        val encodedRange = URLEncoder.encode("${escapeSheetName(sheetTitle)}!A:I", "UTF-8")
+        val maxCols = maxOf(columnCount, rows.maxOfOrNull { it.size } ?: 1).coerceIn(1, 26)
+        val endCol = toColumnLetter(maxCols)
+        val encodedRange = URLEncoder.encode("${escapeSheetName(sheetTitle)}!A:$endCol", "UTF-8")
         // valueInputOption=RAW prevents untrusted PDF text from being interpreted as spreadsheet formulas.
         val url = "$SHEETS_API_BASE/spreadsheets/$safeId/values/$encodedRange:append?valueInputOption=RAW&insertDataOption=INSERT_ROWS"
         val matrix = JSONArray()
@@ -261,6 +314,17 @@ class GoogleDriveSheetsService(
             .header("Authorization", "Bearer $accessToken")
             .build()
         executeForBody(request, accessToken)
+    }
+
+    private fun toColumnLetter(oneBasedCol: Int): String {
+        var n = oneBasedCol.coerceAtLeast(1)
+        val sb = StringBuilder()
+        while (n > 0) {
+            val rem = (n - 1) % 26
+            sb.append(('A' + rem))
+            n = (n - 1) / 26
+        }
+        return sb.reverse().toString()
     }
 
     private fun executeForBody(request: Request, accessToken: String): String {

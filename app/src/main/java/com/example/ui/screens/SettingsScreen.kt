@@ -28,6 +28,7 @@ import androidx.compose.material.icons.filled.Storage
 import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material.icons.filled.WifiOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -57,6 +58,7 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.data.local.DriveSyncState
+import com.example.data.local.WarningLettersSyncState
 import com.example.data.model.AiProviderMode
 import com.example.data.model.OpenRouterConfigState
 import com.example.ui.components.ProviderModeSelector
@@ -77,6 +79,7 @@ fun SettingsScreen(
     providerMode: AiProviderMode,
     openRouterConfig: OpenRouterConfigState,
     driveSyncState: DriveSyncState,
+    warningLettersState: WarningLettersSyncState,
     onSelectProviderMode: (AiProviderMode) -> Unit,
     onSaveOpenRouterKey: (String) -> Unit,
     onClearOpenRouterKey: () -> Unit,
@@ -86,6 +89,9 @@ fun SettingsScreen(
     onSaveDriveFolder: (String) -> Unit,
     onToggleDriveAutoSync: (Boolean) -> Unit,
     onSyncDriveNow: () -> Unit,
+    onToggleWarningWeekly: (Boolean) -> Unit,
+    onToggleWarningPharmaOnly: (Boolean) -> Unit,
+    onSyncWarningLettersNow: () -> Unit,
     onOpenBankSheet: () -> Unit,
     onSignInClick: () -> Unit,
     onSignOutClick: () -> Unit,
@@ -576,6 +582,131 @@ fun SettingsScreen(
                         }
 
                         driveSyncState.lastError?.let { err ->
+                            Text(
+                                text = err,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.error
+                            )
+                        }
+                    }
+                }
+            }
+
+            item {
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(20.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.WarningAmber,
+                                contentDescription = null,
+                                tint = CautionAmber
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "FDA Warning Letters (Weekly Sync)",
+                                    style = MaterialTheme.typography.titleMedium
+                                )
+                                Text(
+                                    text = warningLettersState.lastSyncLabel,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (warningLettersState.trackedLetterCount > 0) SafeEmerald else MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+
+                        Text(
+                            text = "Reads fda.gov Warning Letters and appends structured violation rows into the 'FDA Warning Letters' tab of your linked US FDA Bank Google Sheet (${warningLettersState.trackedLetterCount} letter(s) tracked).",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+
+                        Button(
+                            onClick = onSyncWarningLettersNow,
+                            enabled = !warningLettersState.isSyncing,
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                                .testTag("settings_warning_letters_sync_now_button")
+                        ) {
+                            if (warningLettersState.isSyncing) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    color = MaterialTheme.colorScheme.onPrimary,
+                                    strokeWidth = 2.dp
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Syncing Warning Letters...")
+                            } else {
+                                Text("Sync Warning Letters Now")
+                            }
+                        }
+
+                        if (warningLettersState.isSyncing && warningLettersState.progressText.isNotBlank()) {
+                            Text(
+                                text = warningLettersState.progressText,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Weekly auto-sync (every 7 days)",
+                                    style = MaterialTheme.typography.bodyMedium
+                                )
+                                Text(
+                                    text = "Checks fda.gov automatically in the background once a week.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Switch(
+                                checked = warningLettersState.weeklyEnabled,
+                                onCheckedChange = onToggleWarningWeekly,
+                                modifier = Modifier.testTag("settings_warning_letters_weekly_switch")
+                            )
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Pharma / CDER / CGMP only",
+                                    style = MaterialTheme.typography.bodyMedium
+                                )
+                                Text(
+                                    text = "Filters out unrelated food, tobacco, and cosmetic letters.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Switch(
+                                checked = warningLettersState.pharmaOnly,
+                                onCheckedChange = onToggleWarningPharmaOnly,
+                                modifier = Modifier.testTag("settings_warning_letters_pharma_switch")
+                            )
+                        }
+
+                        warningLettersState.lastError?.let { err ->
                             Text(
                                 text = err,
                                 style = MaterialTheme.typography.labelSmall,

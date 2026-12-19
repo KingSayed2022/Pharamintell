@@ -59,6 +59,8 @@ import com.example.data.repository.AiComplianceService
 import com.example.data.repository.ComplianceRepository
 import com.example.data.repository.DriveAutoSyncCoordinator
 import com.example.data.repository.DriveAutoSyncWorker
+import com.example.data.repository.FdaWarningLettersService
+import com.example.data.repository.FdaWarningLettersWorker
 import com.example.ui.components.DeveloperBottomBanner
 import com.example.ui.components.DeveloperIntroScreen
 import com.example.ui.components.ErrorLogDialog
@@ -163,7 +165,9 @@ private fun GmPilotApp(auth: FirebaseAuth = Firebase.auth) {
                     openRouterPrefs = OpenRouterPreferences(app),
                     drivePrefs = drivePrefs,
                     driveCoordinator = DriveAutoSyncCoordinator(app, repo, pdfStorage, drivePrefs),
+                    warningLettersService = FdaWarningLettersService(app, drivePrefs),
                     onScheduleDriveWorker = { enabled -> DriveAutoSyncWorker.schedule(app, enabled) },
+                    onScheduleWarningWorker = { enabled -> FdaWarningLettersWorker.schedule(app, enabled) },
                     onClearDriveToken = { token -> GoogleDriveAuthHelper.clearToken(app, token) }
                 )
             }
@@ -187,6 +191,7 @@ private fun GmPilotApp(auth: FirebaseAuth = Firebase.auth) {
     val providerMode by viewModel.providerMode.collectAsStateWithLifecycle()
     val openRouterConfig by viewModel.openRouterConfig.collectAsStateWithLifecycle()
     val driveSyncState by viewModel.driveSyncState.collectAsStateWithLifecycle()
+    val warningLettersState by viewModel.warningLettersState.collectAsStateWithLifecycle()
 
     var currentRoute by rememberSaveable { mutableStateOf(GmPilotRoute.HOME) }
     var showErrorLogDialog by rememberSaveable { mutableStateOf(false) }
@@ -222,11 +227,48 @@ private fun GmPilotApp(auth: FirebaseAuth = Firebase.auth) {
         }
     }
 
-    LaunchedEffect(Unit) {
-        if (viewModel.shouldAutoSyncDriveNow()) {
-            when (val outcome = GoogleDriveAuthHelper.authorize(context, allowInteractivePrompt = false)) {
+    val warningConsentLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartIntentSenderForResult()
+    ) { result ->
+        val tokenRes = GoogleDriveAuthHelper.extractTokenFromIntent(context, result.data)
+        tokenRes.fold(
+            onSuccess = { token ->
+                viewModel.runWarningLettersSyncWithToken(token, silent = false)
+            },
+            onFailure = { err ->
+                scope.launch {
+                    snackbarHostState.showSnackbar(err.localizedMessage ?: "Google Sheets consent cancelled.")
+                }
+            }
+        )
+    }
+
+    val startInteractiveWarningLettersSync: () -> Unit = {
+        scope.launch {
+            when (val outcome = GoogleDriveAuthHelper.authorize(context, allowInteractivePrompt = true)) {
                 is GoogleDriveAuthHelper.AuthOutcome.Authorized ->
-                    viewModel.runDriveSyncWithToken(outcome.accessToken, silent = true)
+                    viewModel.runWarningLettersSyncWithToken(outcome.accessToken, silent = false)
+                is GoogleDriveAuthHelper.AuthOutcome.NeedsConsent ->
+                    warningConsentLauncher.launch(outcome.intentSenderRequest)
+                is GoogleDriveAuthHelper.AuthOutcome.Failed ->
+                    snackbarHostState.showSnackbar(outcome.message)
+            }
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        val shouldDrive = viewModel.shouldAutoSyncDriveNow()
+        val shouldWarnings = viewModel.shouldAutoSyncWarningLettersNow()
+        if (shouldDrive || shouldWarnings) {
+            when (val outcome = GoogleDriveAuthHelper.authorize(context, allowInteractivePrompt = false)) {
+                is GoogleDriveAuthHelper.AuthOutcome.Authorized -> {
+                    if (shouldDrive) {
+                        viewModel.runDriveSyncWithToken(outcome.accessToken, silent = true)
+                    }
+                    if (shouldWarnings) {
+                        viewModel.runWarningLettersSyncWithToken(outcome.accessToken, silent = true)
+                    }
+                }
                 else -> Unit
             }
         }
@@ -450,6 +492,7 @@ private fun GmPilotApp(auth: FirebaseAuth = Firebase.auth) {
                     providerMode = providerMode,
                     openRouterConfig = openRouterConfig,
                     driveSyncState = driveSyncState,
+                    warningLettersState = warningLettersState,
                     onSelectProviderMode = viewModel::setProviderMode,
                     onSaveOpenRouterKey = viewModel::saveOpenRouterApiKey,
                     onClearOpenRouterKey = viewModel::clearOpenRouterApiKey,
@@ -459,6 +502,9 @@ private fun GmPilotApp(auth: FirebaseAuth = Firebase.auth) {
                     onSaveDriveFolder = viewModel::saveDriveRootFolder,
                     onToggleDriveAutoSync = viewModel::setDriveAutoSyncEnabled,
                     onSyncDriveNow = startInteractiveDriveSync,
+                    onToggleWarningWeekly = viewModel::setWarningLettersWeeklyEnabled,
+                    onToggleWarningPharmaOnly = viewModel::setWarningLettersPharmaOnly,
+                    onSyncWarningLettersNow = startInteractiveWarningLettersSync,
                     onOpenBankSheet = viewModel::openGoogleSheetsApp,
                     onSignInClick = { launchGoogleSignIn(false) },
                     onSignOutClick = {
