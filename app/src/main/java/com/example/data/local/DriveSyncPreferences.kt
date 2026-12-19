@@ -15,7 +15,8 @@ data class TrackedDrive483Pdf(
     val driveFileId: String,
     val fileName: String,
     val modifiedTime: String,
-    val parsedCount: Int
+    val parsedCount: Int,
+    val pushedSheetId: String = ""
 )
 
 data class DriveSyncState(
@@ -166,7 +167,8 @@ class DriveSyncPreferences(context: Context) {
                             driveFileId = id,
                             fileName = obj.optString("fileName"),
                             modifiedTime = obj.optString("modifiedTime"),
-                            parsedCount = obj.optInt("parsedCount", 0)
+                            parsedCount = obj.optInt("parsedCount", 0),
+                            pushedSheetId = obj.optString("pushedSheetId", "")
                         )
                     )
                 }
@@ -183,6 +185,7 @@ class DriveSyncPreferences(context: Context) {
                     .put("fileName", item.fileName)
                     .put("modifiedTime", item.modifiedTime)
                     .put("parsedCount", item.parsedCount)
+                    .put("pushedSheetId", item.pushedSheetId)
             )
         }
         prefs.edit().putString(KEY_TRACKED_483S, root.toString()).apply()

@@ -535,7 +535,8 @@ class GmPilotViewModel(
                     _driveSyncState.value = summary.updatedState
                     onScheduleDriveWorker(summary.updatedState.autoSyncEnabled)
                     if (!silent || summary.newOrUpdatedGuidelines > 0 || summary.newSheetRowsAppended > 0) {
-                        _statusMessage.value = "Drive synced: +${summary.newOrUpdatedGuidelines} guideline(s), +${summary.newSheetRowsAppended} 483 row(s) added to US FDA Bank."
+                        _statusMessage.value = summary.warningMessage
+                            ?: "Drive synced: +${summary.newOrUpdatedGuidelines} guideline(s), +${summary.newSheetRowsAppended} 483 row(s) added to US FDA Bank."
                     }
                 },
                 onFailure = { error ->

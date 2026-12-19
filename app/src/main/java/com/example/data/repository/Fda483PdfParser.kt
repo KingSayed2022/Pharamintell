@@ -11,7 +11,7 @@ import java.util.Calendar
 object Fda483PdfParser {
 
     private val OBSERVATION_SPLIT_REGEX = Regex(
-        "(?im)^\\s*OBSERVATION\\s+(\\d{1,2})\\b[:.\\-\\s]*"
+        "(?im)(?:^|[|\\u2022\\-])\\s*OBSERVATION\\s*(?:#|NO\\.?|NUMBER)?\\s*(\\d{1,2})\\b[:.\\-\\s]*"
     )
     private val CITATION_REGEX = Regex(
         "\\b(?:21\\s*CFR\\s*(?:Part\\s*\\d+|\\d{2,3}\\.\\d+(?:\\([a-z0-9]+\\))*)|ICH\\s*Q\\d{1,2}(?:\\s*[\\d.]+)?|EU\\s*(?:GMP|Annex)\\s*\\d+|Schedule\\s*M)\\b",
@@ -30,6 +30,9 @@ object Fda483PdfParser {
         driveFileId: String
     ): List<Fda483RecordEntity> {
         val normalized = rawText
+            .replace("\u00A0", " ")
+            .replace("\u2007", " ")
+            .replace("\u202F", " ")
             .replace("\r\n", "\n")
             .replace("\r", "\n")
             .trim()

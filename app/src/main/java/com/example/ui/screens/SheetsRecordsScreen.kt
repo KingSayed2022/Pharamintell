@@ -331,13 +331,18 @@ fun SheetsRecordsScreen(
                         Text(
                             text = when {
                                 driveSyncState.isSyncing -> driveSyncState.progressText.ifBlank { "Parsing Drive FDA 483 PDFs..." }
+                                !driveSyncState.lastError.isNullOrBlank() -> driveSyncState.lastError
                                 driveSyncState.isConnected -> driveSyncState.lastSyncLabel
                                 signedInEmail != null -> "Signed in as $signedInEmail"
-                                else -> "Tap Parse Drive 483s to link US FDA 483 & US FDA Bank"
+                                else -> "Tap Drive 483s to link US FDA 483 & US FDA Bank"
                             },
                             style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 2,
+                            color = if (!driveSyncState.isSyncing && !driveSyncState.lastError.isNullOrBlank()) {
+                                MaterialTheme.colorScheme.error
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                            maxLines = 4,
                             overflow = TextOverflow.Ellipsis
                         )
                     }

@@ -19,6 +19,7 @@ data class DriveSyncSummary(
     val parsed483Pdfs: Int,
     val newSheetRowsAppended: Int,
     val importedFromSheet: Int,
+    val warningMessage: String? = null,
     val updatedState: DriveSyncState
 )
 
@@ -54,6 +55,8 @@ class DriveAutoSyncCoordinator(
             val guidelineSheets = mutableListOf<DriveItem>()
             val fda483Pdfs = mutableListOf<DriveItem>()
             val bankSheets = mutableListOf<DriveItem>()
+            val bankExcelFiles = mutableListOf<DriveItem>()
+            val visitedFolders = mutableSetOf<String>()
 
             scanFolderRecursive(
                 accessToken = accessToken,
@@ -62,15 +65,20 @@ class DriveAutoSyncCoordinator(
                 isIn483Folder = false,
                 isInBankFolder = false,
                 depth = 0,
+                visitedFolders = visitedFolders,
                 guidelinePdfs = guidelinePdfs,
                 guidelineSheets = guidelineSheets,
                 fda483Pdfs = fda483Pdfs,
-                bankSheets = bankSheets
+                bankSheets = bankSheets,
+                bankExcelFiles = bankExcelFiles
             )
 
             // Choose the US FDA Bank Google Sheet (prefer one inside "US FDA Bank" folder, else root-level Sheet).
             val chosenBankSheet = bankSheets.firstOrNull()
-                ?: guidelineSheets.firstOrNull { it.name.contains("fda", ignoreCase = true) || it.name.contains("483", ignoreCase = true) }
+                ?: guidelineSheets.firstOrNull {
+                    it.name.contains("fda", ignoreCase = true) || it.name.contains("483", ignoreCase = true)
+                }
+            val targetSheetId = chosenBankSheet?.id.orEmpty()
 
             // 1. Auto-index new or updated Guideline PDFs into GMPilot's private PDF storage & Room DB.
             val trackedGuidelines = drivePrefs.loadTrackedGuidelines().toMutableMap()
@@ -114,44 +122,56 @@ class DriveAutoSyncCoordinator(
             }
             drivePrefs.saveTrackedGuidelines(trackedGuidelines)
 
-            // 2. Parse new or updated PDFs inside "US FDA 483" folder into Room DB & "US FDA Bank" Google Sheet.
+            // 2. Parse new, updated, OR not-yet-pushed PDFs inside "US FDA 483" folder.
             val tracked483 = drivePrefs.loadTracked483Pdfs().toMutableMap()
             var newlyParsed483Pdfs = 0
-            val newlyParsedRows = mutableListOf<Pair<Fda483RecordEntity, String>>()
+            var scanned483Count = 0
+            var parseFailureCount = 0
+            val candidateRows = mutableListOf<Pair<Fda483RecordEntity, String>>()
+            val parsedThisRun = mutableListOf<Pair<DriveItem, Int>>()
             val tempDir = File(context.cacheDir, "fda483_tmp").apply { mkdirs() }
 
             for ((index, pdfItem) in fda483Pdfs.withIndex()) {
                 val existing = tracked483[pdfItem.id]
-                if (existing != null && existing.modifiedTime == pdfItem.modifiedTime) continue
+                val alreadyParsedCurrent = existing != null && existing.modifiedTime == pdfItem.modifiedTime
+                val alreadyPushedToCurrentSheet = targetSheetId.isNotEmpty() && existing?.pushedSheetId == targetSheetId
+                if (alreadyParsedCurrent && alreadyPushedToCurrentSheet) continue
+                if (alreadyParsedCurrent && targetSheetId.isEmpty()) continue
 
                 onProgress("Parsing FDA 483 (${index + 1}/${fda483Pdfs.size}): ${pdfItem.name}")
                 val tmpPdf = File(tempDir, "${pdfItem.id}.pdf")
                 val dl = driveService.downloadPdfToFile(accessToken, pdfItem.id, tmpPdf)
-                if (dl.isFailure) continue
+                if (dl.isFailure) {
+                    parseFailureCount++
+                    continue
+                }
 
                 try {
                     val text = pdfStorage.extractFullText(tmpPdf)
                     val records = Fda483PdfParser.parseObservations(text, pdfItem.name, pdfItem.id)
-                    records.forEach { rec ->
-                        repository.addLocal483Record(rec)
-                        newlyParsedRows.add(rec to pdfItem.name)
+                    if (records.isEmpty()) {
+                        scanned483Count++
+                        AppErrorLogger.log(
+                            "Fda483Parse",
+                            "No selectable text extracted from ${pdfItem.name} (text length=${text.trim().length}). Likely a scanned image-only PDF."
+                        )
+                    } else {
+                        records.forEach { rec ->
+                            repository.addLocal483Record(rec)
+                            candidateRows.add(rec to pdfItem.name)
+                        }
+                        newlyParsed483Pdfs++
                     }
-                    tracked483[pdfItem.id] = TrackedDrive483Pdf(
-                        driveFileId = pdfItem.id,
-                        fileName = pdfItem.name,
-                        modifiedTime = pdfItem.modifiedTime,
-                        parsedCount = records.size
-                    )
-                    if (records.isNotEmpty()) newlyParsed483Pdfs++
+                    parsedThisRun.add(pdfItem to records.size)
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
+                    parseFailureCount++
                     AppErrorLogger.log("Fda483Parse", "Failed to parse ${pdfItem.name}", e)
                 } finally {
                     tmpPdf.delete()
                 }
             }
-            drivePrefs.saveTracked483Pdfs(tracked483)
 
             // 3. Sync with the Google Sheet stored in "US FDA Bank" (if present).
             var appendedSheetRows = 0
@@ -162,16 +182,18 @@ class DriveAutoSyncCoordinator(
                 onProgress("Updating Google Sheet: ${chosenBankSheet.name}...")
                 val tabTitle = driveService.getFirstSheetTitle(accessToken, chosenBankSheet.id)
                 val existingRows = driveService.readSheetRows(accessToken, chosenBankSheet.id, tabTitle)
-                if (existingRows.isEmpty()) {
+                val headerMissing = existingRows.isEmpty() || existingRows.first().all { it.isBlank() }
+                if (headerMissing) {
                     driveService.ensureHeaders(accessToken, chosenBankSheet.id, tabTitle, sheetHeaders)
                 }
 
-                val existingObsIds = existingRows.drop(1)
+                val existingObsIds = existingRows.drop(if (headerMissing) 0 else 1)
                     .mapNotNull { it.getOrNull(0)?.trim()?.takeIf { s -> s.isNotEmpty() } }
                     .toSet()
 
-                // Append newly parsed 483 observations (deduplicated by Obs #).
-                val rowsToAppend = newlyParsedRows
+                // Deduplicate within this batch as well as against existing Sheet rows.
+                val rowsToAppend = candidateRows
+                    .distinctBy { (rec, _) -> rec.obsNumber }
                     .filter { (rec, _) -> rec.obsNumber !in existingObsIds }
                     .map { (rec, sourceFile) ->
                         listOf(
@@ -191,9 +213,20 @@ class DriveAutoSyncCoordinator(
                     appendedSheetRows = rowsToAppend.size
                 }
 
+                // Mark PDFs as pushed ONLY after Sheet append succeeded.
+                parsedThisRun.forEach { (pdfItem, count) ->
+                    tracked483[pdfItem.id] = TrackedDrive483Pdf(
+                        driveFileId = pdfItem.id,
+                        fileName = pdfItem.name,
+                        modifiedTime = pdfItem.modifiedTime,
+                        parsedCount = count,
+                        pushedSheetId = if (count > 0) chosenBankSheet.id else ""
+                    )
+                }
+
                 // Also pull any Sheet-only 483 rows into local Room DB so offline search stays updated.
                 val localObsIds = repository.getAll483Once().map { it.obsNumber }.toSet()
-                existingRows.drop(1).forEach { row ->
+                existingRows.drop(if (headerMissing) 0 else 1).forEach { row ->
                     val obsId = row.getOrNull(0)?.trim().orEmpty()
                     val title = row.getOrNull(4)?.trim().orEmpty()
                     if (obsId.isNotEmpty() && title.isNotEmpty() && obsId !in localObsIds) {
@@ -213,17 +246,46 @@ class DriveAutoSyncCoordinator(
                         importedFromSheet++
                     }
                 }
+            } else {
+                // Save parsed status with empty pushedSheetId so rows auto-push once a Google Sheet is linked.
+                parsedThisRun.forEach { (pdfItem, count) ->
+                    tracked483[pdfItem.id] = TrackedDrive483Pdf(
+                        driveFileId = pdfItem.id,
+                        fileName = pdfItem.name,
+                        modifiedTime = pdfItem.modifiedTime,
+                        parsedCount = count,
+                        pushedSheetId = ""
+                    )
+                }
             }
+            drivePrefs.saveTracked483Pdfs(tracked483)
+
+            val warnings = buildList {
+                if (chosenBankSheet == null && bankExcelFiles.isNotEmpty()) {
+                    val excelName = bankExcelFiles.first().name
+                    add("Found Excel file '$excelName' — Google Sheets API cannot edit .xlsx directly. Open it in Drive and tap File → Save as Google Sheets.")
+                } else if (chosenBankSheet == null) {
+                    add("No Google Sheet found in US FDA Bank folder. Create a Google Sheet inside US FDA Bank (or save an Excel file as Google Sheets).")
+                }
+                if (fda483Pdfs.isEmpty()) {
+                    add("No PDFs found in a US FDA 483 folder inside the linked Drive root folder.")
+                }
+                if (scanned483Count > 0) {
+                    add("$scanned483Count 483 PDF(s) appear to be scanned image-only (no readable text).")
+                }
+                if (parseFailureCount > 0) {
+                    add("$parseFailureCount 483 PDF(s) failed to download or parse (check Error Log).")
+                }
+            }
+            val warningText = warnings.joinToString(" ").takeIf { it.isNotBlank() }
 
             val now = System.currentTimeMillis()
             val stamp = SimpleDateFormat("dd MMM hh:mm a", Locale.getDefault()).format(Date(now))
             val summaryText = buildString {
                 append("Synced $stamp • ")
                 append("+$updatedGuidelineCount guideline(s), ")
-                append("+$appendedSheetRows 483 row(s)")
-                if (chosenBankSheet == null && fda483Pdfs.isNotEmpty()) {
-                    append(" (No Sheet found in US FDA Bank)")
-                }
+                append("${fda483Pdfs.size} 483 PDF(s), ")
+                append("+$appendedSheetRows row(s)")
             }
             drivePrefs.setConnected(true)
             drivePrefs.saveSyncSnapshot(
@@ -233,9 +295,9 @@ class DriveAutoSyncCoordinator(
                 bankSheetName = chosenBankSheet?.name,
                 bankSheetUrl = sheetUrl,
                 guidelineCount = trackedGuidelines.size,
-                parsed483Count = tracked483.size,
+                parsed483Count = fda483Pdfs.size,
                 guidelineSheetCount = guidelineSheets.size,
-                error = null
+                error = warningText
             )
 
             Result.success(
@@ -244,6 +306,7 @@ class DriveAutoSyncCoordinator(
                     parsed483Pdfs = newlyParsed483Pdfs,
                     newSheetRowsAppended = appendedSheetRows,
                     importedFromSheet = importedFromSheet,
+                    warningMessage = warningText,
                     updatedState = drivePrefs.loadState()
                 )
             )
@@ -274,19 +337,26 @@ class DriveAutoSyncCoordinator(
         isIn483Folder: Boolean,
         isInBankFolder: Boolean,
         depth: Int,
+        visitedFolders: MutableSet<String>,
         guidelinePdfs: MutableList<DriveItem>,
         guidelineSheets: MutableList<DriveItem>,
         fda483Pdfs: MutableList<DriveItem>,
-        bankSheets: MutableList<DriveItem>
+        bankSheets: MutableList<DriveItem>,
+        bankExcelFiles: MutableList<DriveItem>
     ) {
-        if (depth > 3) return
+        if (depth > 4 || !visitedFolders.add(folderId)) return
         val items = driveService.listFolderItems(accessToken, folderId, folderPath)
         for (item in items) {
             when {
                 item.isFolder -> {
-                    val lowerName = item.name.lowercase()
-                    val childIs483 = isIn483Folder || ("483" in lowerName && "bank" !in lowerName)
-                    val childIsBank = isInBankFolder || "fda bank" in lowerName || lowerName == "bank"
+                    val normName = item.name.lowercase()
+                        .replace(Regex("[_\\-]+"), " ")
+                        .replace(Regex("\\s+"), " ")
+                        .trim()
+                    val childIsBank = isInBankFolder ||
+                        ("fda" in normName && "bank" in normName) ||
+                        normName == "bank"
+                    val childIs483 = !childIsBank && (isIn483Folder || "483" in normName)
                     val childPath = if (folderPath.isBlank()) item.name else "$folderPath/${item.name}"
                     scanFolderRecursive(
                         accessToken = accessToken,
@@ -295,10 +365,12 @@ class DriveAutoSyncCoordinator(
                         isIn483Folder = childIs483,
                         isInBankFolder = childIsBank,
                         depth = depth + 1,
+                        visitedFolders = visitedFolders,
                         guidelinePdfs = guidelinePdfs,
                         guidelineSheets = guidelineSheets,
                         fda483Pdfs = fda483Pdfs,
-                        bankSheets = bankSheets
+                        bankSheets = bankSheets,
+                        bankExcelFiles = bankExcelFiles
                     )
                 }
                 item.isPdf -> {
@@ -308,6 +380,11 @@ class DriveAutoSyncCoordinator(
                 item.isGoogleSheet -> {
                     if (isInBankFolder) bankSheets.add(item)
                     else guidelineSheets.add(item)
+                }
+                item.isExcelFile -> {
+                    if (isInBankFolder || item.name.contains("fda", ignoreCase = true) || item.name.contains("483", ignoreCase = true)) {
+                        bankExcelFiles.add(item)
+                    }
                 }
             }
         }

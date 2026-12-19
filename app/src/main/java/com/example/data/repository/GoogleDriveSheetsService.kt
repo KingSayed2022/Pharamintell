@@ -25,11 +25,19 @@ data class DriveItem(
     val isFolder: Boolean get() = mimeType == MIME_FOLDER
     val isPdf: Boolean get() = mimeType == MIME_PDF || name.endsWith(".pdf", ignoreCase = true)
     val isGoogleSheet: Boolean get() = mimeType == MIME_SHEET
+    val isExcelFile: Boolean
+        get() = mimeType == MIME_XLSX ||
+            mimeType == MIME_XLS ||
+            name.endsWith(".xlsx", ignoreCase = true) ||
+            name.endsWith(".xls", ignoreCase = true)
 
     companion object {
         const val MIME_FOLDER = "application/vnd.google-apps.folder"
         const val MIME_PDF = "application/pdf"
         const val MIME_SHEET = "application/vnd.google-apps.spreadsheet"
+        const val MIME_SHORTCUT = "application/vnd.google-apps.shortcut"
+        const val MIME_XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        const val MIME_XLS = "application/vnd.ms-excel"
     }
 }
 
@@ -55,7 +63,10 @@ class GoogleDriveSheetsService(
 
         do {
             val query = URLEncoder.encode("'$safeId' in parents and trashed = false", "UTF-8")
-            val fields = URLEncoder.encode("nextPageToken,files(id,name,mimeType,modifiedTime,size)", "UTF-8")
+            val fields = URLEncoder.encode(
+                "nextPageToken,files(id,name,mimeType,modifiedTime,size,shortcutDetails(targetId,targetMimeType))",
+                "UTF-8"
+            )
             val tokenParam = pageToken?.let { "&pageToken=${URLEncoder.encode(it, "UTF-8")}" }.orEmpty()
             val url = "$DRIVE_API_BASE/files?q=$query&pageSize=100&fields=$fields&includeItemsFromAllDrives=true&supportsAllDrives=true$tokenParam"
 
@@ -70,14 +81,24 @@ class GoogleDriveSheetsService(
             val files = root.optJSONArray("files") ?: JSONArray()
             for (i in 0 until files.length()) {
                 val obj = files.optJSONObject(i) ?: continue
-                val id = obj.optString("id").trim()
+                var id = obj.optString("id").trim()
                 val name = obj.optString("name").trim()
+                var mimeType = obj.optString("mimeType")
+                if (mimeType == DriveItem.MIME_SHORTCUT) {
+                    val details = obj.optJSONObject("shortcutDetails")
+                    val targetId = details?.optString("targetId")?.trim().orEmpty()
+                    val targetMime = details?.optString("targetMimeType")?.trim().orEmpty()
+                    if (targetId.isNotEmpty() && targetMime.isNotEmpty()) {
+                        id = targetId
+                        mimeType = targetMime
+                    }
+                }
                 if (id.isEmpty() || name.isEmpty()) continue
                 collected.add(
                     DriveItem(
                         id = id,
                         name = name,
-                        mimeType = obj.optString("mimeType"),
+                        mimeType = mimeType,
                         modifiedTime = obj.optString("modifiedTime"),
                         sizeBytes = obj.optString("size").toLongOrNull() ?: 0L,
                         folderPath = folderPath
@@ -227,8 +248,13 @@ class GoogleDriveSheetsService(
         client.newCall(request).execute().use { response ->
             val body = response.body?.string().orEmpty()
             if (!response.isSuccessful) {
-                val msg = extractGoogleApiError(body, "HTTP ${response.code}")
-                throw GoogleApiHttpException(response.code, sanitize(msg, accessToken))
+                val rawMsg = extractGoogleApiError(body, "HTTP ${response.code}")
+                val helpfulMsg = if (response.code == 403 && request.method != "GET") {
+                    "$rawMsg — Make sure the Google Sheet is shared with Editor permission."
+                } else {
+                    rawMsg
+                }
+                throw GoogleApiHttpException(response.code, sanitize(helpfulMsg, accessToken))
             }
             return body
         }
