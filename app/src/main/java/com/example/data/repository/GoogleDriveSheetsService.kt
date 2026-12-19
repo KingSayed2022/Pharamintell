@@ -118,7 +118,7 @@ class GoogleDriveSheetsService(
     ): Result<File> = withContext(Dispatchers.IO) {
         try {
             val safeId = validateDriveId(fileId)
-            val url = "$DRIVE_API_BASE/files/$safeId?alt=media&supportsAllDrives=true"
+            val url = "$DRIVE_API_BASE/files/$safeId?alt=media&supportsAllDrives=true&acknowledgeAbuse=true"
             val request = Request.Builder()
                 .url(url)
                 .get()
@@ -126,7 +126,9 @@ class GoogleDriveSheetsService(
                 .build()
 
             val tempFile = File(destinationFile.parentFile, "${destinationFile.name}.part")
+            var contentType = ""
             client.newCall(request).execute().use { response ->
+                contentType = response.header("Content-Type").orEmpty()
                 if (!response.isSuccessful) {
                     val err = sanitize(response.body?.string().orEmpty().take(200), accessToken)
                     throw GoogleApiHttpException(response.code, "Drive download failed (HTTP ${response.code}): $err")
@@ -141,6 +143,23 @@ class GoogleDriveSheetsService(
             if (tempFile.length() < 16L) {
                 tempFile.delete()
                 return@withContext Result.failure(IOException("Downloaded PDF is empty or truncated."))
+            }
+
+            val headerBytes = tempFile.inputStream().use { input ->
+                val buf = ByteArray(minOf(1024L, tempFile.length()).toInt())
+                val read = input.read(buf)
+                if (read > 0) buf.copyOf(read) else ByteArray(0)
+            }
+            val headerAscii = String(headerBytes, Charsets.ISO_8859_1)
+            if (!headerAscii.contains("%PDF-")) {
+                val preview = sanitize(
+                    headerAscii.replace(Regex("\\s+"), " ").trim().take(160),
+                    accessToken
+                )
+                val sizeBytes = tempFile.length()
+                tempFile.delete()
+                val msg = "File is not a valid PDF (type=$contentType, bytes=$sizeBytes): $preview"
+                throw IOException(msg)
             }
 
             if (destinationFile.exists()) destinationFile.delete()

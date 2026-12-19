@@ -147,15 +147,20 @@ class DriveAutoSyncCoordinator(
                 }
 
                 try {
-                    val text = pdfStorage.extractFullText(tmpPdf)
+                    val (text, usedOcr) = pdfStorage.extractTextWithOcrFallback(tmpPdf) { page, total ->
+                        onProgress("OCR scanning ${pdfItem.name.take(22)} (p.$page/$total)...")
+                    }
                     val records = Fda483PdfParser.parseObservations(text, pdfItem.name, pdfItem.id)
                     if (records.isEmpty()) {
                         scanned483Count++
                         AppErrorLogger.log(
                             "Fda483Parse",
-                            "No selectable text extracted from ${pdfItem.name} (text length=${text.trim().length}). Likely a scanned image-only PDF."
+                            "No readable text extracted from ${pdfItem.name} even after OCR (text length=${text.trim().length})."
                         )
                     } else {
+                        if (usedOcr) {
+                            onProgress("Extracted ${records.size} obs via OCR from ${pdfItem.name.take(22)}")
+                        }
                         records.forEach { rec ->
                             repository.addLocal483Record(rec)
                             candidateRows.add(rec to pdfItem.name)

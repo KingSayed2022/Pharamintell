@@ -17,7 +17,8 @@ object Fda483PdfParser {
         "\\b(?:21\\s*CFR\\s*(?:Part\\s*\\d+|\\d{2,3}\\.\\d+(?:\\([a-z0-9]+\\))*)|ICH\\s*Q\\d{1,2}(?:\\s*[\\d.]+)?|EU\\s*(?:GMP|Annex)\\s*\\d+|Schedule\\s*M)\\b",
         RegexOption.IGNORE_CASE
     )
-    private val YEAR_REGEX = Regex("\\b(199\\d|20[0-3]\\d)\\b")
+    private val FOUR_DIGIT_YEAR_REGEX = Regex("\\b(199\\d|20[0-2]\\d)\\b")
+    private val SHORT_DATE_YEAR_REGEX = Regex("\\b\\d{1,2}[./\\-]\\d{1,2}[./\\-](\\d{2})\\b")
     private val COMPANY_PATTERNS = listOf(
         Regex("(?im)NAME\\s+AND\\s+TITLE\\s+OF\\s+INDIVIDUAL[^\\n]*\\n+\\s*(?:[^\\n]+\\n)?\\s*FIRM\\s+NAME\\s*[:\\-]?\\s*([^\\n]{3,90})"),
         Regex("(?im)FIRM\\s+NAME\\s*[:\\-]?\\s*([^\\n]{3,90})"),
@@ -40,10 +41,8 @@ object Fda483PdfParser {
             return emptyList()
         }
 
-        val defaultYear = Calendar.getInstance().get(Calendar.YEAR)
-        val year = YEAR_REGEX.find(sourceFileName)?.value?.toIntOrNull()
-            ?: YEAR_REGEX.find(normalized.take(1500))?.value?.toIntOrNull()
-            ?: defaultYear
+        val currentYear = Calendar.getInstance().get(Calendar.YEAR)
+        val year = extractInspectionYear(sourceFileName, normalized, currentYear)
 
         val company = extractCompanyName(normalized, sourceFileName)
         val shortHash = shortHash(driveFileId.ifBlank { sourceFileName })
@@ -105,12 +104,40 @@ object Fda483PdfParser {
         return fileName
             .removeSuffix(".pdf")
             .removeSuffix(".PDF")
+            .replace(Regex("(?i)^\\s*emailing\\s+"), "")
             .replace(Regex("[_\\-]+"), " ")
             .replace(Regex("\\b483\\b", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("(?i)\\b(?:redacted|final)\\b"), "")
             .replace(Regex("\\s+"), " ")
             .trim()
             .take(60)
             .ifBlank { "FDA 483 Facility" }
+    }
+
+    private fun extractInspectionYear(fileName: String, body: String, currentYear: Int): Int {
+        val validRange = 1995..(currentYear + 1)
+        FOUR_DIGIT_YEAR_REGEX.findAll(fileName)
+            .mapNotNull { it.groupValues[1].toIntOrNull() }
+            .firstOrNull { it in validRange }
+            ?.let { return it }
+
+        SHORT_DATE_YEAR_REGEX.findAll(fileName)
+            .mapNotNull { it.groupValues[1].toIntOrNull()?.let { yy -> 2000 + yy } }
+            .firstOrNull { it in validRange }
+            ?.let { return it }
+
+        val header = body.take(2000)
+        FOUR_DIGIT_YEAR_REGEX.findAll(header)
+            .mapNotNull { it.groupValues[1].toIntOrNull() }
+            .firstOrNull { it in validRange }
+            ?.let { return it }
+
+        SHORT_DATE_YEAR_REGEX.findAll(header)
+            .mapNotNull { it.groupValues[1].toIntOrNull()?.let { yy -> 2000 + yy } }
+            .firstOrNull { it in validRange }
+            ?.let { return it }
+
+        return currentYear
     }
 
     private fun extractCitations(text: String): String {

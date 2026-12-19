@@ -2,6 +2,7 @@ package com.example.data.local
 
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.pdf.PdfDocument
@@ -9,12 +10,14 @@ import android.graphics.pdf.PdfRenderer
 import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.provider.OpenableColumns
-import android.util.Log
 import androidx.core.content.FileProvider
 import com.example.core.AppErrorLogger
 import com.example.data.model.DraftedDocumentResult
 import com.example.data.model.Fda483RecordEntity
 import com.example.data.model.PdfDocumentEntity
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.text.TextRecognition
+import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
 import com.tom_roush.pdfbox.io.MemoryUsageSetting
 import com.tom_roush.pdfbox.pdmodel.PDDocument
@@ -22,6 +25,7 @@ import com.tom_roush.pdfbox.text.PDFTextStripper
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -143,6 +147,7 @@ class PdfStorageManager(private val context: Context) {
     }
 
     suspend fun extractFullText(pdfFile: File): String = withContext(Dispatchers.IO) {
+        if (!hasPdfHeader(pdfFile)) return@withContext ""
         ensurePdfBoxInitialized()
         PDDocument.load(pdfFile, MemoryUsageSetting.setupTempFileOnly()).use { pdDoc ->
             val stripper = PDFTextStripper()
@@ -150,6 +155,77 @@ class PdfStorageManager(private val context: Context) {
             stripper.getText(pdDoc)
         }
     }
+
+    /**
+     * Extracts text with PDFBox first; if the PDF is scanned/image-only (< 80 chars),
+     * automatically runs free, on-device ML Kit OCR page-by-page using Android PdfRenderer.
+     */
+    suspend fun extractTextWithOcrFallback(
+        pdfFile: File,
+        maxPages: Int = 20,
+        onPageProgress: (page: Int, totalPages: Int) -> Unit = { _, _ -> }
+    ): Pair<String, Boolean> = withContext(Dispatchers.IO) {
+        val pdfBoxText = runCatching { extractFullText(pdfFile) }.getOrDefault("").trim()
+        if (pdfBoxText.length >= 80) {
+            return@withContext pdfBoxText to false
+        }
+
+        val ocrText = StringBuilder()
+        val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+        try {
+            ParcelFileDescriptor.open(pdfFile, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+                PdfRenderer(pfd).use { renderer ->
+                    val total = minOf(renderer.pageCount, maxPages)
+                    for (pageIndex in 0 until total) {
+                        onPageProgress(pageIndex + 1, total)
+                        var bitmap: Bitmap? = null
+                        try {
+                            renderer.openPage(pageIndex).use { page ->
+                                val maxDim = 2048f
+                                val baseScale = 2.0f
+                                val scale = minOf(
+                                    baseScale,
+                                    maxDim / maxOf(page.width, page.height).coerceAtLeast(1)
+                                ).coerceAtLeast(1.0f)
+                                val width = (page.width * scale).toInt().coerceAtLeast(1)
+                                val height = (page.height * scale).toInt().coerceAtLeast(1)
+                                bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+                                bitmap!!.eraseColor(Color.WHITE)
+                                page.render(bitmap!!, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                            }
+                            val image = InputImage.fromBitmap(bitmap!!, 0)
+                            val recognized = recognizer.process(image).await()
+                            val pageText = recognized.text.trim()
+                            if (pageText.isNotEmpty()) {
+                                ocrText.append(pageText).append("\n\n")
+                            }
+                        } catch (e: Exception) {
+                            AppErrorLogger.log("PdfOcr", "OCR failed on page ${pageIndex + 1} of ${pdfFile.name}", e)
+                        } finally {
+                            bitmap?.recycle()
+                        }
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            AppErrorLogger.log("PdfOcr", "Could not open scanned PDF for OCR: ${pdfFile.name}", e)
+        } finally {
+            runCatching { recognizer.close() }
+        }
+
+        val combined = ocrText.toString().trim()
+        if (combined.length >= 40) combined to true else pdfBoxText to false
+    }
+
+    private fun hasPdfHeader(file: File): Boolean = runCatching {
+        if (!file.exists() || file.length() < 8L) return false
+        file.inputStream().use { input ->
+            val buf = ByteArray(minOf(1024L, file.length()).toInt())
+            val read = input.read(buf)
+            if (read <= 0) return false
+            String(buf, 0, read, Charsets.ISO_8859_1).contains("%PDF-")
+        }
+    }.getOrDefault(false)
 
     suspend fun buildSmartGroundingContext(
         selectedDocs: List<PdfDocumentEntity>,
@@ -253,6 +329,9 @@ class PdfStorageManager(private val context: Context) {
     private suspend fun ensureIndexCached(pdfFile: File): List<Pair<Int, String>> {
         val indexFile = indexFileFor(pdfFile)
         val extracted = mutableListOf<Pair<Int, String>>()
+        if (!hasPdfHeader(pdfFile)) {
+            return extracted
+        }
         try {
             ensurePdfBoxInitialized()
             PDDocument.load(pdfFile, MemoryUsageSetting.setupTempFileOnly()).use { pdDoc ->

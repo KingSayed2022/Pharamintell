@@ -342,7 +342,7 @@ fun SheetsRecordsScreen(
                             } else {
                                 MaterialTheme.colorScheme.onSurfaceVariant
                             },
-                            maxLines = 4,
+                            maxLines = 6,
                             overflow = TextOverflow.Ellipsis
                         )
                     }
