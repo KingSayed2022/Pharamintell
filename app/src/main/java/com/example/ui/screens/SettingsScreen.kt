@@ -20,7 +20,9 @@ import androidx.compose.material.icons.filled.AccountCircle
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.BugReport
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.CloudSync
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.OpenInNew
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Storage
 import androidx.compose.material.icons.filled.Sync
@@ -54,6 +56,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import com.example.R
+import com.example.data.local.DriveSyncState
 import com.example.data.model.AiProviderMode
 import com.example.data.model.OpenRouterConfigState
 import com.example.ui.components.ProviderModeSelector
@@ -73,12 +76,17 @@ fun SettingsScreen(
     errorLogCount: Int,
     providerMode: AiProviderMode,
     openRouterConfig: OpenRouterConfigState,
+    driveSyncState: DriveSyncState,
     onSelectProviderMode: (AiProviderMode) -> Unit,
     onSaveOpenRouterKey: (String) -> Unit,
     onClearOpenRouterKey: () -> Unit,
     onOpenModelPicker: () -> Unit,
     onRefreshOpenRouterModels: () -> Unit,
     onToggleOpenRouterAutoSwitch: (Boolean) -> Unit,
+    onSaveDriveFolder: (String) -> Unit,
+    onToggleDriveAutoSync: (Boolean) -> Unit,
+    onSyncDriveNow: () -> Unit,
+    onOpenBankSheet: () -> Unit,
     onSignInClick: () -> Unit,
     onSignOutClick: () -> Unit,
     onSyncNow: () -> Unit,
@@ -88,6 +96,7 @@ fun SettingsScreen(
 ) {
     var apiKeyDraft by remember { mutableStateOf("") }
     var revealKey by remember { mutableStateOf(false) }
+    var driveFolderDraft by remember(driveSyncState.rootFolderId) { mutableStateOf(driveSyncState.rootFolderId) }
     Box(
         modifier = modifier.fillMaxSize(),
         contentAlignment = Alignment.TopCenter
@@ -416,6 +425,161 @@ fun SettingsScreen(
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurface,
                                 modifier = Modifier.padding(10.dp)
+                            )
+                        }
+                    }
+                }
+            }
+
+            item {
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(20.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.CloudSync,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Google Drive Auto-Sync",
+                                    style = MaterialTheme.typography.titleMedium
+                                )
+                                Text(
+                                    text = driveSyncState.lastSyncLabel,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (driveSyncState.isConnected) SafeEmerald else MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+
+                        OutlinedTextField(
+                            value = driveFolderDraft,
+                            onValueChange = { driveFolderDraft = it },
+                            label = { Text("Drive Root Folder Link or ID") },
+                            singleLine = true,
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("settings_drive_folder_input")
+                        )
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Button(
+                                onClick = onSyncDriveNow,
+                                enabled = !driveSyncState.isSyncing,
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(48.dp)
+                                    .testTag("settings_drive_sync_now_button")
+                            ) {
+                                if (driveSyncState.isSyncing) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(16.dp),
+                                        color = MaterialTheme.colorScheme.onPrimary,
+                                        strokeWidth = 2.dp
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Syncing...")
+                                } else {
+                                    Text(if (driveSyncState.isConnected) "Sync Drive Now" else "Connect & Sync")
+                                }
+                            }
+                            if (driveFolderDraft.trim() != driveSyncState.rootFolderId) {
+                                OutlinedButton(
+                                    onClick = { onSaveDriveFolder(driveFolderDraft) },
+                                    shape = RoundedCornerShape(14.dp),
+                                    modifier = Modifier
+                                        .height(48.dp)
+                                        .testTag("settings_drive_save_folder_button")
+                                ) {
+                                    Text("Save")
+                                }
+                            }
+                        }
+
+                        if (driveSyncState.linkedBankSheetName != null) {
+                            Surface(
+                                color = SafeEmeraldContainer.copy(alpha = 0.5f),
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = "US FDA Bank Sheet Linked",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = SafeEmerald,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                        Text(
+                                            text = "${driveSyncState.linkedBankSheetName} • ${driveSyncState.indexedGuidelineCount} guideline(s), ${driveSyncState.parsed483PdfCount} FDA 483 PDF(s)",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurface
+                                        )
+                                    }
+                                    IconButton(
+                                        onClick = onOpenBankSheet,
+                                        modifier = Modifier.testTag("settings_open_bank_sheet_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Filled.OpenInNew,
+                                            contentDescription = "Open US FDA Bank Sheet",
+                                            tint = SafeEmerald
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Auto-sync guidelines & 483 PDFs",
+                                    style = MaterialTheme.typography.bodyMedium
+                                )
+                                Text(
+                                    text = "Checks Drive on app open and every 6 hours in the background.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Switch(
+                                checked = driveSyncState.autoSyncEnabled,
+                                onCheckedChange = onToggleDriveAutoSync,
+                                modifier = Modifier.testTag("settings_drive_autosync_switch")
+                            )
+                        }
+
+                        driveSyncState.lastError?.let { err ->
+                            Text(
+                                text = err,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.error
                             )
                         }
                     }

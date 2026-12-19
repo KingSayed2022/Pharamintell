@@ -59,6 +59,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.data.local.DriveSyncState
 import com.example.data.model.Fda483RecordEntity
 import com.example.ui.theme.SafeEmerald
 import com.example.ui.theme.SafeEmeraldContainer
@@ -71,8 +72,10 @@ fun SheetsRecordsScreen(
     records: List<Fda483RecordEntity>,
     lastSyncedLabel: String,
     isSyncing: Boolean,
+    driveSyncState: DriveSyncState,
     signedInEmail: String?,
     onSyncNow: () -> Unit,
+    onSyncDrive483s: () -> Unit,
     onRequestGoogleSignIn: () -> Unit,
     onExportCsv: (List<Fda483RecordEntity>) -> Unit,
     onOpenGoogleSheetsApp: () -> Unit,
@@ -315,21 +318,35 @@ fun SheetsRecordsScreen(
                     )
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = lastSyncedLabel,
-                            style = MaterialTheme.typography.titleSmall,
-                            color = SafeEmerald
-                        )
-                        Text(
-                            text = if (signedInEmail != null) {
-                                "Signed in as $signedInEmail"
+                            text = if (driveSyncState.linkedBankSheetName != null) {
+                                "US FDA Bank: ${driveSyncState.linkedBankSheetName}"
                             } else {
-                                "Tap Sync Now to sign in with Google & back up records"
+                                lastSyncedLabel
                             },
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            style = MaterialTheme.typography.titleSmall,
+                            color = SafeEmerald,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
+                        Text(
+                            text = when {
+                                driveSyncState.isSyncing -> driveSyncState.progressText.ifBlank { "Parsing Drive FDA 483 PDFs..." }
+                                driveSyncState.isConnected -> driveSyncState.lastSyncLabel
+                                signedInEmail != null -> "Signed in as $signedInEmail"
+                                else -> "Tap Parse Drive 483s to link US FDA 483 & US FDA Bank"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    TextButton(
+                        onClick = onSyncDrive483s,
+                        enabled = !driveSyncState.isSyncing,
+                        modifier = Modifier.testTag("sheets_parse_drive_483_button")
+                    ) {
+                        Text(if (driveSyncState.isSyncing) "..." else "Drive 483s")
                     }
                 }
             }

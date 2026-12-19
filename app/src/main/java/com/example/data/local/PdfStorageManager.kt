@@ -107,6 +107,50 @@ class PdfStorageManager(private val context: Context) {
         }
     }
 
+    fun createPdfDestination(displayName: String): File {
+        val safeFileName = displayName.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+        return File(pdfDir, "${System.currentTimeMillis()}_$safeFileName")
+    }
+
+    suspend fun importPdfFromLocalFile(
+        targetFile: File,
+        displayName: String,
+        sourceOrigin: String = "Google Drive"
+    ): Result<PdfDocumentEntity> = withContext(Dispatchers.IO) {
+        try {
+            val sizeBytes = targetFile.length()
+            if (sizeBytes <= 0L) {
+                targetFile.delete()
+                return@withContext Result.failure(IllegalStateException("Downloaded PDF is empty."))
+            }
+            val pageCount = countPdfPages(targetFile)
+            ensureIndexCached(targetFile)
+            val title = displayName.removeSuffix(".pdf").removeSuffix(".PDF")
+            Result.success(
+                PdfDocumentEntity(
+                    title = title,
+                    fileName = displayName,
+                    localPath = targetFile.absolutePath,
+                    pageCount = pageCount,
+                    sizeBytes = sizeBytes,
+                    sourceOrigin = sourceOrigin,
+                    selectedForAi = true
+                )
+            )
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun extractFullText(pdfFile: File): String = withContext(Dispatchers.IO) {
+        ensurePdfBoxInitialized()
+        PDDocument.load(pdfFile, MemoryUsageSetting.setupTempFileOnly()).use { pdDoc ->
+            val stripper = PDFTextStripper()
+            stripper.sortByPosition = true
+            stripper.getText(pdDoc)
+        }
+    }
+
     suspend fun buildSmartGroundingContext(
         selectedDocs: List<PdfDocumentEntity>,
         query: String
@@ -497,8 +541,11 @@ class DocumentExporter(private val context: Context) {
         context.startActivity(Intent.createChooser(intent, title))
     }
 
-    fun openGoogleSheetsWebOrApp() {
-        val intent = Intent(Intent.ACTION_VIEW, Uri.parse("https://docs.google.com/spreadsheets/u/0/")).apply {
+    fun openGoogleSheetsWebOrApp(sheetUrl: String? = null) {
+        val target = sheetUrl
+            ?.takeIf { it.startsWith("https://docs.google.com/spreadsheets/", ignoreCase = true) }
+            ?: "https://docs.google.com/spreadsheets/u/0/"
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(target)).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         context.startActivity(intent)

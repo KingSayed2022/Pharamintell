@@ -4,8 +4,10 @@ import android.app.Application
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.Crossfade
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.WindowInsets
@@ -44,15 +46,19 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
+import com.example.core.GoogleDriveAuthHelper
 import com.example.core.attemptAutoSignIn
 import com.example.core.configureAppCheck
 import com.example.core.onGoogleSignInClicked
 import com.example.core.signOutUser
 import com.example.data.local.DocumentExporter
+import com.example.data.local.DriveSyncPreferences
 import com.example.data.local.OpenRouterPreferences
 import com.example.data.local.PdfStorageManager
 import com.example.data.repository.AiComplianceService
 import com.example.data.repository.ComplianceRepository
+import com.example.data.repository.DriveAutoSyncCoordinator
+import com.example.data.repository.DriveAutoSyncWorker
 import com.example.ui.components.DeveloperBottomBanner
 import com.example.ui.components.DeveloperIntroScreen
 import com.example.ui.components.ErrorLogDialog
@@ -146,12 +152,19 @@ private fun GmPilotApp(auth: FirebaseAuth = Firebase.auth) {
         factory = viewModelFactory {
             initializer {
                 val app = checkNotNull(this[APPLICATION_KEY]) as Application
+                val repo = ComplianceRepository(app)
+                val pdfStorage = PdfStorageManager(app)
+                val drivePrefs = DriveSyncPreferences(app)
                 GmPilotViewModel(
-                    repository = ComplianceRepository(app),
-                    pdfStorage = PdfStorageManager(app),
+                    repository = repo,
+                    pdfStorage = pdfStorage,
                     exporter = DocumentExporter(app),
                     aiService = AiComplianceService(),
-                    openRouterPrefs = OpenRouterPreferences(app)
+                    openRouterPrefs = OpenRouterPreferences(app),
+                    drivePrefs = drivePrefs,
+                    driveCoordinator = DriveAutoSyncCoordinator(app, repo, pdfStorage, drivePrefs),
+                    onScheduleDriveWorker = { enabled -> DriveAutoSyncWorker.schedule(app, enabled) },
+                    onClearDriveToken = { token -> GoogleDriveAuthHelper.clearToken(app, token) }
                 )
             }
         }
@@ -173,11 +186,51 @@ private fun GmPilotApp(auth: FirebaseAuth = Firebase.auth) {
     val errorLogs by viewModel.errorLogs.collectAsStateWithLifecycle()
     val providerMode by viewModel.providerMode.collectAsStateWithLifecycle()
     val openRouterConfig by viewModel.openRouterConfig.collectAsStateWithLifecycle()
+    val driveSyncState by viewModel.driveSyncState.collectAsStateWithLifecycle()
 
     var currentRoute by rememberSaveable { mutableStateOf(GmPilotRoute.HOME) }
     var showErrorLogDialog by rememberSaveable { mutableStateOf(false) }
     var showModelPickerDialog by rememberSaveable { mutableStateOf(false) }
     val snackbarHostState = remember { SnackbarHostState() }
+
+    val driveConsentLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartIntentSenderForResult()
+    ) { result ->
+        val tokenRes = GoogleDriveAuthHelper.extractTokenFromIntent(context, result.data)
+        tokenRes.fold(
+            onSuccess = { token ->
+                viewModel.runDriveSyncWithToken(token, silent = false)
+            },
+            onFailure = { err ->
+                scope.launch {
+                    snackbarHostState.showSnackbar(err.localizedMessage ?: "Google Drive consent cancelled.")
+                }
+            }
+        )
+    }
+
+    val startInteractiveDriveSync: () -> Unit = {
+        scope.launch {
+            when (val outcome = GoogleDriveAuthHelper.authorize(context, allowInteractivePrompt = true)) {
+                is GoogleDriveAuthHelper.AuthOutcome.Authorized ->
+                    viewModel.runDriveSyncWithToken(outcome.accessToken, silent = false)
+                is GoogleDriveAuthHelper.AuthOutcome.NeedsConsent ->
+                    driveConsentLauncher.launch(outcome.intentSenderRequest)
+                is GoogleDriveAuthHelper.AuthOutcome.Failed ->
+                    snackbarHostState.showSnackbar(outcome.message)
+            }
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        if (viewModel.shouldAutoSyncDriveNow()) {
+            when (val outcome = GoogleDriveAuthHelper.authorize(context, allowInteractivePrompt = false)) {
+                is GoogleDriveAuthHelper.AuthOutcome.Authorized ->
+                    viewModel.runDriveSyncWithToken(outcome.accessToken, silent = true)
+                else -> Unit
+            }
+        }
+    }
 
     val openModelPickerOrSettings: () -> Unit = {
         if (openRouterConfig.isConfigured) {
@@ -346,8 +399,10 @@ private fun GmPilotApp(auth: FirebaseAuth = Firebase.auth) {
                     records = fda483Records,
                     lastSyncedLabel = lastSyncedLabel,
                     isSyncing = isSyncing,
+                    driveSyncState = driveSyncState,
                     signedInEmail = currentUser?.email,
                     onSyncNow = viewModel::syncWithCloud,
+                    onSyncDrive483s = startInteractiveDriveSync,
                     onRequestGoogleSignIn = { launchGoogleSignIn(true) },
                     onExportCsv = viewModel::export483RecordsToCsv,
                     onOpenGoogleSheetsApp = viewModel::openGoogleSheetsApp,
@@ -375,6 +430,8 @@ private fun GmPilotApp(auth: FirebaseAuth = Firebase.auth) {
                 GmPilotRoute.MY_PDFS -> MyPdfsScreen(
                     pdfs = pdfDocuments,
                     isImporting = isImportingPdfs,
+                    driveSyncState = driveSyncState,
+                    onSyncDriveNow = startInteractiveDriveSync,
                     onImportPdfs = viewModel::importPdfs,
                     onTogglePdfForAi = viewModel::togglePdfForAi,
                     onSetAllPdfsForAi = viewModel::setAllPdfsSelectedForAi,
@@ -392,12 +449,17 @@ private fun GmPilotApp(auth: FirebaseAuth = Firebase.auth) {
                     errorLogCount = errorLogs.size,
                     providerMode = providerMode,
                     openRouterConfig = openRouterConfig,
+                    driveSyncState = driveSyncState,
                     onSelectProviderMode = viewModel::setProviderMode,
                     onSaveOpenRouterKey = viewModel::saveOpenRouterApiKey,
                     onClearOpenRouterKey = viewModel::clearOpenRouterApiKey,
                     onOpenModelPicker = { showModelPickerDialog = true },
                     onRefreshOpenRouterModels = viewModel::refreshOpenRouterFreeModels,
                     onToggleOpenRouterAutoSwitch = viewModel::setOpenRouterAutoSwitch,
+                    onSaveDriveFolder = viewModel::saveDriveRootFolder,
+                    onToggleDriveAutoSync = viewModel::setDriveAutoSyncEnabled,
+                    onSyncDriveNow = startInteractiveDriveSync,
+                    onOpenBankSheet = viewModel::openGoogleSheetsApp,
                     onSignInClick = { launchGoogleSignIn(false) },
                     onSignOutClick = {
                         signOutUser(credentialManager, scope) {

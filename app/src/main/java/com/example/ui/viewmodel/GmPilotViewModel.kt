@@ -7,6 +7,8 @@ import androidx.lifecycle.viewModelScope
 import com.example.core.AppErrorLogger
 import com.example.core.ErrorLogEntry
 import com.example.data.local.DocumentExporter
+import com.example.data.local.DriveSyncPreferences
+import com.example.data.local.DriveSyncState
 import com.example.data.local.OpenRouterPreferences
 import com.example.data.local.PdfGroundingContext
 import com.example.data.local.PdfStorageManager
@@ -21,6 +23,8 @@ import com.example.data.model.PdfDocumentEntity
 import com.example.data.model.SituationAnalysisResult
 import com.example.data.repository.AiComplianceService
 import com.example.data.repository.ComplianceRepository
+import com.example.data.repository.DriveAutoSyncCoordinator
+import com.example.data.repository.GoogleApiHttpException
 import com.example.data.repository.OfflineComplianceEngine
 import com.example.data.repository.OpenRouterService
 import kotlinx.coroutines.CancellationException
@@ -49,6 +53,10 @@ class GmPilotViewModel(
     private val exporter: DocumentExporter,
     private val aiService: AiComplianceService,
     private val openRouterPrefs: OpenRouterPreferences,
+    private val drivePrefs: DriveSyncPreferences,
+    private val driveCoordinator: DriveAutoSyncCoordinator,
+    private val onScheduleDriveWorker: (Boolean) -> Unit = {},
+    private val onClearDriveToken: suspend (String) -> Unit = {},
     private val openRouterService: OpenRouterService = OpenRouterService()
 ) : ViewModel() {
 
@@ -109,6 +117,9 @@ class GmPilotViewModel(
 
     private val _openRouterConfig = MutableStateFlow(openRouterPrefs.buildConfigState())
     val openRouterConfig: StateFlow<OpenRouterConfigState> = _openRouterConfig.asStateFlow()
+
+    private val _driveSyncState = MutableStateFlow(drivePrefs.loadState())
+    val driveSyncState: StateFlow<DriveSyncState> = _driveSyncState.asStateFlow()
 
     private var lastQuestionText: String = ""
     private var lastSituationText: String = ""
@@ -475,8 +486,69 @@ class GmPilotViewModel(
     }
 
     fun openGoogleSheetsApp() {
-        runCatching { exporter.openGoogleSheetsWebOrApp() }
+        val targetUrl = _driveSyncState.value.linkedBankSheetUrl
+        runCatching { exporter.openGoogleSheetsWebOrApp(targetUrl) }
             .onFailure { _statusMessage.value = "Install Google Sheets or a browser to open Sheets." }
+    }
+
+    fun saveDriveRootFolder(rawInput: String) {
+        val savedId = drivePrefs.saveRootFolderId(rawInput)
+        if (savedId == null) {
+            _statusMessage.value = "Paste a valid Google Drive folder link or folder ID."
+            return
+        }
+        _driveSyncState.value = drivePrefs.loadState()
+        _statusMessage.value = "Saved Drive folder ID: $savedId"
+    }
+
+    fun setDriveAutoSyncEnabled(enabled: Boolean) {
+        drivePrefs.setAutoSyncEnabled(enabled)
+        _driveSyncState.value = drivePrefs.loadState()
+        onScheduleDriveWorker(enabled && _driveSyncState.value.isConnected)
+        _statusMessage.value = if (enabled) {
+            "Auto-sync ON — checks Drive on open & every 6 hours."
+        } else {
+            "Auto-sync OFF — tap Sync Drive Now whenever needed."
+        }
+    }
+
+    fun shouldAutoSyncDriveNow(): Boolean {
+        val state = _driveSyncState.value
+        if (!state.autoSyncEnabled || !state.isConnected || state.isSyncing) return false
+        val tenMinutesMs = 10L * 60L * 1000L
+        return (System.currentTimeMillis() - state.lastSyncTimeMillis) >= tenMinutesMs
+    }
+
+    fun runDriveSyncWithToken(accessToken: String, silent: Boolean = false) {
+        if (_driveSyncState.value.isSyncing) return
+        viewModelScope.launch {
+            _driveSyncState.value = _driveSyncState.value.copy(
+                isSyncing = true,
+                progressText = "Connecting to Google Drive...",
+                lastError = null
+            )
+            val result = driveCoordinator.runSync(accessToken) { step ->
+                _driveSyncState.value = _driveSyncState.value.copy(progressText = step)
+            }
+            result.fold(
+                onSuccess = { summary ->
+                    _driveSyncState.value = summary.updatedState
+                    onScheduleDriveWorker(summary.updatedState.autoSyncEnabled)
+                    if (!silent || summary.newOrUpdatedGuidelines > 0 || summary.newSheetRowsAppended > 0) {
+                        _statusMessage.value = "Drive synced: +${summary.newOrUpdatedGuidelines} guideline(s), +${summary.newSheetRowsAppended} 483 row(s) added to US FDA Bank."
+                    }
+                },
+                onFailure = { error ->
+                    if (error is GoogleApiHttpException && error.code == 401) {
+                        onClearDriveToken(accessToken)
+                    }
+                    _driveSyncState.value = drivePrefs.loadState()
+                    if (!silent) {
+                        _statusMessage.value = AppErrorLogger.formatUserError(error, "Google Drive sync failed.")
+                    }
+                }
+            )
+        }
     }
 
     fun importPdfs(uris: List<Uri>) {

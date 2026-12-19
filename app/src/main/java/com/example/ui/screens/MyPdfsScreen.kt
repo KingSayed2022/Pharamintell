@@ -22,6 +22,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.CloudSync
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.OpenInNew
@@ -35,6 +36,7 @@ import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
@@ -51,14 +53,19 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.data.local.DriveSyncState
 import com.example.data.model.PdfDocumentEntity
 import com.example.ui.theme.CautionAmber
 import com.example.ui.theme.CautionAmberContainer
+import com.example.ui.theme.SafeEmerald
+import com.example.ui.theme.SafeEmeraldContainer
 
 @Composable
 fun MyPdfsScreen(
     pdfs: List<PdfDocumentEntity>,
     isImporting: Boolean,
+    driveSyncState: DriveSyncState,
+    onSyncDriveNow: () -> Unit,
     onImportPdfs: (List<Uri>) -> Unit,
     onTogglePdfForAi: (PdfDocumentEntity) -> Unit,
     onSetAllPdfsForAi: (Boolean) -> Unit,
@@ -158,6 +165,59 @@ fun MyPdfsScreen(
                             )
                             Spacer(modifier = Modifier.width(8.dp))
                             Text("Add PDFs (Phone or Drive)")
+                        }
+                    }
+                    OutlinedButton(
+                        onClick = onSyncDriveNow,
+                        enabled = !driveSyncState.isSyncing && !isImporting,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("pdfs_sync_drive_button")
+                    ) {
+                        if (driveSyncState.isSyncing) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 2.dp
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = driveSyncState.progressText.ifBlank { "Syncing Google Drive..." },
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Filled.CloudSync,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(if (driveSyncState.isConnected) "Sync Drive Guidelines & 483s" else "Connect Google Drive Folder")
+                        }
+                    }
+
+                    if (driveSyncState.isConnected || driveSyncState.lastError != null) {
+                        Surface(
+                            color = if (driveSyncState.lastError != null) {
+                                MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.6f)
+                            } else {
+                                SafeEmeraldContainer.copy(alpha = 0.45f)
+                            },
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = driveSyncState.lastError ?: driveSyncState.lastSyncLabel,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (driveSyncState.lastError != null) {
+                                    MaterialTheme.colorScheme.error
+                                } else {
+                                    SafeEmerald
+                                },
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                            )
                         }
                     }
                 }
