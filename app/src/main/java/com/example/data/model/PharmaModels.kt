@@ -83,14 +83,31 @@ data class ComplianceQaMessage(
     val reference: String = "",
     val example: String = "",
     val source: String = "",
-    val isStreaming: Boolean = false
+    val isStreaming: Boolean = false,
+    val userQuery: String = "",
+    val guidelinesAnswer: String = "",
+    val guidelinesReference: String = "",
+    val guidelinesExample: String = "",
+    val guidelinesSource: String = "",
+    val fda483Answer: String = "",
+    val fda483Reference: String = "",
+    val fda483Example: String = "",
+    val fda483Source: String = ""
 )
 
 data class ComplianceQaStructuredAnswer(
     val answer: String,
     val reference: String,
     val example: String,
-    val source: String
+    val source: String,
+    val guidelinesAnswer: String = "",
+    val guidelinesReference: String = "",
+    val guidelinesExample: String = "",
+    val guidelinesSource: String = "",
+    val fda483Answer: String = "",
+    val fda483Reference: String = "",
+    val fda483Example: String = "",
+    val fda483Source: String = ""
 )
 
 data class SimilarCaseMatch(

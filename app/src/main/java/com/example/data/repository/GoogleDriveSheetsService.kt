@@ -174,10 +174,27 @@ class GoogleDriveSheetsService(
         }
     }
 
+    suspend fun getAccountEmail(accessToken: String): String? = withContext(Dispatchers.IO) {
+        val request = Request.Builder()
+            .url("$DRIVE_API_BASE/about?fields=user(emailAddress)")
+            .get()
+            .header("Authorization", "Bearer $accessToken")
+            .build()
+        val body = executeForBody(request, accessToken)
+        JSONObject(body)
+            .optJSONObject("user")
+            ?.optString("emailAddress")
+            ?.trim()
+            ?.takeIf { it.contains("@") }
+    }
+
     suspend fun getFirstSheetTitle(accessToken: String, spreadsheetId: String): String =
+        getFirstSheetInfo(accessToken, spreadsheetId).second
+
+    suspend fun getFirstSheetInfo(accessToken: String, spreadsheetId: String): Pair<Int, String> =
         withContext(Dispatchers.IO) {
             val safeId = validateDriveId(spreadsheetId)
-            val fields = URLEncoder.encode("properties.title,sheets.properties.title", "UTF-8")
+            val fields = URLEncoder.encode("properties.title,sheets.properties(sheetId,title)", "UTF-8")
             val url = "$SHEETS_API_BASE/spreadsheets/$safeId?fields=$fields"
             val request = Request.Builder()
                 .url(url)
@@ -186,12 +203,12 @@ class GoogleDriveSheetsService(
                 .build()
             val body = executeForBody(request, accessToken)
             val root = JSONObject(body)
-            val sheets = root.optJSONArray("sheets")
-            sheets?.optJSONObject(0)
+            val props = root.optJSONArray("sheets")
+                ?.optJSONObject(0)
                 ?.optJSONObject("properties")
-                ?.optString("title")
-                ?.takeIf { it.isNotBlank() }
-                ?: "Sheet1"
+            val sheetId = props?.optInt("sheetId", 0) ?: 0
+            val title = props?.optString("title")?.takeIf { it.isNotBlank() } ?: "Sheet1"
+            sheetId to title
         }
 
     suspend fun ensureTabExists(
@@ -310,6 +327,77 @@ class GoogleDriveSheetsService(
         val payload = JSONObject().put("values", matrix).toString()
         val request = Request.Builder()
             .url(url)
+            .post(payload.toRequestBody(JSON_MEDIA_TYPE))
+            .header("Authorization", "Bearer $accessToken")
+            .build()
+        executeForBody(request, accessToken)
+    }
+
+    /**
+     * Writes rows explicitly starting at Column A of [startRowOneBased], avoiding
+     * Google Sheets :append table-offset guessing when earlier rows have uneven widths.
+     */
+    suspend fun writeRowsAt(
+        accessToken: String,
+        spreadsheetId: String,
+        sheetTitle: String,
+        startRowOneBased: Int,
+        rows: List<List<String>>,
+        columnCount: Int
+    ) = withContext(Dispatchers.IO) {
+        if (rows.isEmpty()) return@withContext
+        val safeId = validateDriveId(spreadsheetId)
+        val safeStart = startRowOneBased.coerceAtLeast(1)
+        val maxCols = maxOf(columnCount, rows.maxOfOrNull { it.size } ?: 1).coerceIn(1, 26)
+        val endCol = toColumnLetter(maxCols)
+        val endRow = safeStart + rows.size - 1
+        val encodedRange = URLEncoder.encode("${escapeSheetName(sheetTitle)}!A$safeStart:$endCol$endRow", "UTF-8")
+        val url = "$SHEETS_API_BASE/spreadsheets/$safeId/values/$encodedRange?valueInputOption=RAW"
+        val matrix = JSONArray()
+        rows.forEach { row ->
+            val arr = JSONArray()
+            for (c in 0 until maxCols) {
+                arr.put(row.getOrNull(c).orEmpty().take(2500))
+            }
+            matrix.put(arr)
+        }
+        val payload = JSONObject().put("values", matrix).toString()
+        val request = Request.Builder()
+            .url(url)
+            .put(payload.toRequestBody(JSON_MEDIA_TYPE))
+            .header("Authorization", "Bearer $accessToken")
+            .build()
+        executeForBody(request, accessToken)
+    }
+
+    suspend fun deleteRowsByIndices(
+        accessToken: String,
+        spreadsheetId: String,
+        sheetId: Int,
+        rowIndicesZeroBased: List<Int>
+    ) = withContext(Dispatchers.IO) {
+        val sortedDesc = rowIndicesZeroBased.filter { it >= 0 }.distinct().sortedDescending()
+        if (sortedDesc.isEmpty()) return@withContext
+        val safeId = validateDriveId(spreadsheetId)
+        val requests = JSONArray()
+        sortedDesc.forEach { rowIdx ->
+            requests.put(
+                JSONObject().put(
+                    "deleteDimension",
+                    JSONObject().put(
+                        "range",
+                        JSONObject()
+                            .put("sheetId", sheetId)
+                            .put("dimension", "ROWS")
+                            .put("startIndex", rowIdx)
+                            .put("endIndex", rowIdx + 1)
+                    )
+                )
+            )
+        }
+        val payload = JSONObject().put("requests", requests).toString()
+        val request = Request.Builder()
+            .url("$SHEETS_API_BASE/spreadsheets/$safeId:batchUpdate")
             .post(payload.toRequestBody(JSON_MEDIA_TYPE))
             .header("Authorization", "Bearer $accessToken")
             .build()

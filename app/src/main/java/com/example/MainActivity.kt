@@ -227,13 +227,21 @@ private fun GmPilotApp(auth: FirebaseAuth = Firebase.auth) {
         }
     }
 
+    var pendingWarningLetterUrl by rememberSaveable { mutableStateOf<String?>(null) }
+
     val warningConsentLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartIntentSenderForResult()
     ) { result ->
         val tokenRes = GoogleDriveAuthHelper.extractTokenFromIntent(context, result.data)
+        val pendingUrl = pendingWarningLetterUrl
+        pendingWarningLetterUrl = null
         tokenRes.fold(
             onSuccess = { token ->
-                viewModel.runWarningLettersSyncWithToken(token, silent = false)
+                if (!pendingUrl.isNullOrBlank()) {
+                    viewModel.runSingleWarningLetterUrlWithToken(token, pendingUrl)
+                } else {
+                    viewModel.runWarningLettersSyncWithToken(token, silent = false)
+                }
             },
             onFailure = { err ->
                 scope.launch {
@@ -244,6 +252,7 @@ private fun GmPilotApp(auth: FirebaseAuth = Firebase.auth) {
     }
 
     val startInteractiveWarningLettersSync: () -> Unit = {
+        pendingWarningLetterUrl = null
         scope.launch {
             when (val outcome = GoogleDriveAuthHelper.authorize(context, allowInteractivePrompt = true)) {
                 is GoogleDriveAuthHelper.AuthOutcome.Authorized ->
@@ -252,6 +261,24 @@ private fun GmPilotApp(auth: FirebaseAuth = Firebase.auth) {
                     warningConsentLauncher.launch(outcome.intentSenderRequest)
                 is GoogleDriveAuthHelper.AuthOutcome.Failed ->
                     snackbarHostState.showSnackbar(outcome.message)
+            }
+        }
+    }
+
+    val startInteractiveWarningUrlImport: (String) -> Unit = { rawUrl ->
+        pendingWarningLetterUrl = rawUrl
+        scope.launch {
+            when (val outcome = GoogleDriveAuthHelper.authorize(context, allowInteractivePrompt = true)) {
+                is GoogleDriveAuthHelper.AuthOutcome.Authorized -> {
+                    pendingWarningLetterUrl = null
+                    viewModel.runSingleWarningLetterUrlWithToken(outcome.accessToken, rawUrl)
+                }
+                is GoogleDriveAuthHelper.AuthOutcome.NeedsConsent ->
+                    warningConsentLauncher.launch(outcome.intentSenderRequest)
+                is GoogleDriveAuthHelper.AuthOutcome.Failed -> {
+                    pendingWarningLetterUrl = null
+                    snackbarHostState.showSnackbar(outcome.message)
+                }
             }
         }
     }
@@ -505,6 +532,7 @@ private fun GmPilotApp(auth: FirebaseAuth = Firebase.auth) {
                     onToggleWarningWeekly = viewModel::setWarningLettersWeeklyEnabled,
                     onToggleWarningPharmaOnly = viewModel::setWarningLettersPharmaOnly,
                     onSyncWarningLettersNow = startInteractiveWarningLettersSync,
+                    onImportWarningLetterUrl = startInteractiveWarningUrlImport,
                     onOpenBankSheet = viewModel::openGoogleSheetsApp,
                     onSignInClick = { launchGoogleSignIn(false) },
                     onSignOutClick = {

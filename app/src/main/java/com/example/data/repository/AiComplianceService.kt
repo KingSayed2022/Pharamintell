@@ -52,10 +52,14 @@ class AiComplianceService {
 
     private val qaSchema = Schema.obj(
         properties = mapOf(
-            "answer" to Schema.string(description = "Clear, accurate regulatory / cGMP explanation"),
-            "reference" to Schema.string(description = "Exact regulatory citation (e.g., ICH Q7 Section 12.10, WHO TRS, EU GMP, CDSCO Schedule M, or FDA Guidance)"),
-            "example" to Schema.string(description = "Practical real-world cGMP shop-floor, CSV, or lab example"),
-            "source" to Schema.string(description = "Primary source PDF filename and page number(s), or standard regulatory guideline")
+            "guidelinesAnswer" to Schema.string(description = "Well-spaced, readable regulatory / cGMP guidance explanation (use short paragraphs separated by blank lines and bullet points where helpful; do NOT mix FDA 483 inspection observations here)"),
+            "guidelinesReference" to Schema.string(description = "Exact regulatory guideline citations (e.g., 21 CFR 211.192, ICH Q7 Section 12.10, WHO TRS, EU GMP, CDSCO Schedule M, PDF filename & page)"),
+            "guidelinesExample" to Schema.string(description = "Practical real-world cGMP shop-floor, CSV, or lab compliance example"),
+            "guidelinesSource" to Schema.string(description = "Primary guideline PDF filename & page number(s), or standard regulatory guideline"),
+            "fda483Answer" to Schema.string(description = "Well-spaced summary ONLY of relevant US FDA Form 483 inspection observations, warning trends, and what investigators cite (separate each observation with a blank line; if no local 483 matches, provide typical FDA 483 citation patterns for this topic)"),
+            "fda483Reference" to Schema.string(description = "Exact FDA 483 observation numbers, years, and CFR citations referenced"),
+            "fda483Example" to Schema.string(description = "Concrete CAPA / inspection-readiness action to prevent this FDA 483 observation"),
+            "fda483Source" to Schema.string(description = "Source of 483 records (e.g., Local FDA 483 Database / US FDA Inspection Patterns)")
         )
     )
 
@@ -129,16 +133,20 @@ class AiComplianceService {
             "observations" to Schema.array(
                 items = Schema.obj(
                     properties = mapOf(
-                        "obsNumber" to Schema.string(description = "Clean sequential number like 1, 2, 3"),
-                        "feiNumber" to Schema.string(description = "7-10 digit FEI number if stated, else empty string"),
-                        "subjectCitation" to Schema.string(description = "Main violation heading or 21 CFR citation title"),
-                        "keyReferences" to Schema.string(description = "Semicolon-separated 21 CFR clauses, SOPs, batches, equipment IDs, or product names"),
-                        "summaryOfViolations" to Schema.string(description = "Concise factual violation summary formatted as A) ... B) ..."),
-                        "category" to Schema.string(description = "Domain / Subcategory label such as CGMP / Quality Control or Data Integrity"),
-                        "status" to Schema.string(description = "Usually Open - Warning Letter Issued")
+                        "obsNumber" to Schema.string(description = "WL-1, WL-2, WL-3..."),
+                        "auditorNames" to Schema.string(description = "FDA signatory name(s) and/or issuing office (e.g., Francis Godwin / CDER & CVM)"),
+                        "subjectCitation" to Schema.string(description = "Exact violation heading or 21 CFR citation opening the finding"),
+                        "year" to Schema.integer(description = "4-digit inspection year"),
+                        "inspectionDates" to Schema.string(description = "Inspection date range from the opening paragraph (e.g., March 18 - March 26, 2026)"),
+                        "firmName" to Schema.string(description = "Exact legal firm name"),
+                        "feiNumber" to Schema.string(description = "7-10 digit FEI number stated in the letter"),
+                        "keyReferences" to Schema.string(description = "Semicolon-separated MARCS-CMS #, 21 CFR clauses, SOPs, batches, equipment/instruments (HPLC/FTIR), or products"),
+                        "summaryOfViolations" to Schema.string(description = "Concise factual violation summary formatted as A) ... B) ... C) ..."),
+                        "category" to Schema.string(description = "Domain / Subcategory label such as Investigations / CAPA or Data Integrity / Computer Systems"),
+                        "status" to Schema.string(description = "Open - Warning Letter Issued (date)")
                     )
                 ),
-                description = "All numbered violations/observations from the FDA Warning Letter"
+                description = "All distinct violations/observations from the FDA Warning Letter"
             )
         )
     )
@@ -162,7 +170,10 @@ class AiComplianceService {
     private val qaSystemPrompt =
         "You are GMPilot, a senior pharmaceutical cGMP regulatory compliance AI specialist covering US FDA (21 CFR 210/211/11), " +
             "ICH (Q7/Q8/Q9/Q10/Q11/Q12), WHO TRS, EU GMP & Annex 11, Health Canada, CDSCO Schedule M, and GAMP 5. " +
-            "When relevant excerpts from the user's PDF library are provided, prioritize them and cite the exact PDF filename and page number(s) in 'source' and 'reference'."
+            "ALWAYS separate your answer cleanly into TWO distinct sections: " +
+            "(1) guidelines* — strictly regulatory/guideline rules & PDF excerpts, using short paragraphs and bullet points with blank lines between points, and " +
+            "(2) fda483* — strictly US FDA Form 483 observations, citations, and preventive actions. " +
+            "When PDF excerpts are provided, prioritize them and cite exact PDF filename and page number(s)."
 
     private val primaryQaModel by lazy { createModel(PRIMARY_MODEL, qaSchema, 8192, ThinkingLevel.LOW, qaSystemPrompt) }
     private val fallbackQaModel by lazy { createModel(FALLBACK_MODEL, qaSchema, 8192, ThinkingLevel.MINIMAL, qaSystemPrompt) }
@@ -316,13 +327,50 @@ class AiComplianceService {
 
         if (jsonString.isBlank()) throw IllegalStateException("AI returned an empty answer.")
         val json = parseJsonSafely(jsonString, "AskQuestion")
-        val fallbackSource = pdfGrounding.matchedExcerpts.firstOrNull()?.let { "${it.fileName}, Page ${it.pageNumber}" }
+        val fallbackGuidelineSource = pdfGrounding.matchedExcerpts.firstOrNull()?.let { "${it.fileName}, Page ${it.pageNumber}" }
             ?: "Regulatory cGMP Guidance"
+        val fallback483Source = relevant483s.firstOrNull()?.let { "Local FDA 483 DB (${it.obsNumber})" }
+            ?: "US FDA 483 Citation Patterns"
+        val gAnswer = json.optString("guidelinesAnswer")
+            .ifBlank { json.optString("answer", "No guideline summary generated.") }
+        val gRef = json.optString("guidelinesReference")
+            .ifBlank { json.optString("reference", "21 CFR Part 211 / ICH Q10") }
+        val gExample = json.optString("guidelinesExample")
+            .ifBlank { json.optString("example", "Maintain contemporaneous ALCOA+ audit trails.") }
+        val gSource = json.optString("guidelinesSource")
+            .ifBlank { json.optString("source", fallbackGuidelineSource) }
+        val fAnswer = json.optString("fda483Answer").ifBlank {
+            if (relevant483s.isNotEmpty()) {
+                relevant483s.take(4).joinToString("\n\n") {
+                    "• ${it.obsNumber} (${it.year}, ${it.company}) — ${it.title}\n${it.summary}"
+                }
+            } else {
+                "No direct local Form FDA 483 record matched this exact query. Review related CFR citations under the Guidelines tab or sync more 483 PDFs from Drive."
+            }
+        }
+        val fRef = json.optString("fda483Reference").ifBlank {
+            relevant483s.take(3).joinToString("; ") { "${it.obsNumber} [${it.citation}]" }
+                .ifBlank { "21 CFR Part 211" }
+        }
+        val fExample = json.optString("fda483Example").ifBlank {
+            relevant483s.firstOrNull()?.preventiveControl?.takeIf { it.isNotBlank() }
+                ?: "Perform documented QA impact assessment and verify CAPA effectiveness before closing."
+        }
+        val fSource = json.optString("fda483Source").ifBlank { fallback483Source }
+
         return ComplianceQaStructuredAnswer(
-            answer = json.optString("answer", "No response generated."),
-            reference = json.optString("reference", "21 CFR Part 211 / ICH Q10"),
-            example = json.optString("example", "Maintain contemporaneous ALCOA+ audit trails."),
-            source = json.optString("source", fallbackSource)
+            answer = gAnswer,
+            reference = gRef,
+            example = gExample,
+            source = gSource,
+            guidelinesAnswer = gAnswer,
+            guidelinesReference = gRef,
+            guidelinesExample = gExample,
+            guidelinesSource = gSource,
+            fda483Answer = fAnswer,
+            fda483Reference = fRef,
+            fda483Example = fExample,
+            fda483Source = fSource
         )
     }
 

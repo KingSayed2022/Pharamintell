@@ -620,11 +620,41 @@ class DocumentExporter(private val context: Context) {
         context.startActivity(Intent.createChooser(intent, title))
     }
 
-    fun openGoogleSheetsWebOrApp(sheetUrl: String? = null) {
-        val target = sheetUrl
+    fun openGoogleSheetsWebOrApp(sheetUrl: String? = null, syncedEmail: String? = null) {
+        val baseUrl = sheetUrl
             ?.takeIf { it.startsWith("https://docs.google.com/spreadsheets/", ignoreCase = true) }
             ?: "https://docs.google.com/spreadsheets/u/0/"
-        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(target)).apply {
+        val cleanEmail = syncedEmail?.trim().orEmpty()
+        val authUrl = if (cleanEmail.contains("@") && !baseUrl.contains("authuser=", ignoreCase = true)) {
+            val sep = if ("?" in baseUrl) "&" else "?"
+            "$baseUrl${sep}authuser=${android.net.Uri.encode(cleanEmail)}"
+        } else {
+            baseUrl
+        }
+
+        if (cleanEmail.contains("@")) {
+            val sheetsIntent = Intent(Intent.ACTION_VIEW, Uri.parse(authUrl)).apply {
+                setPackage("com.google.android.apps.docs.editors.sheets")
+                putExtra("android.accounts.extra.ACCOUNT_NAME", cleanEmail)
+                putExtra("authAccount", cleanEmail)
+                putExtra("accountName", cleanEmail)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            val openedInApp = runCatching {
+                context.startActivity(sheetsIntent)
+                true
+            }.getOrDefault(false)
+            if (openedInApp) return
+
+            val chooserUrl = "https://accounts.google.com/AccountChooser?Email=${android.net.Uri.encode(cleanEmail)}&continue=${android.net.Uri.encode(authUrl)}"
+            val browserIntent = Intent(Intent.ACTION_VIEW, Uri.parse(chooserUrl)).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(browserIntent)
+            return
+        }
+
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(authUrl)).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         context.startActivity(intent)

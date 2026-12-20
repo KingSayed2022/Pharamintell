@@ -123,7 +123,10 @@ class OpenRouterService(
             "You are GMPilot, a senior pharmaceutical cGMP compliance specialist covering US FDA (21 CFR 210/211/11), " +
                 "ICH (Q7-Q12), WHO TRS, EU GMP & Annex 11, Health Canada, CDSCO Schedule M, and GAMP 5. " +
                 "Return ONLY a valid JSON object (no markdown) with exact string keys: " +
-                "answer, reference, example, source. Cite matched PDF filenames and page numbers."
+                "guidelinesAnswer, guidelinesReference, guidelinesExample, guidelinesSource, " +
+                "fda483Answer, fda483Reference, fda483Example, fda483Source. " +
+                "Keep guidelines* strictly focused on regulatory guidelines and matched PDF excerpts (short spaced paragraphs & bullets). " +
+                "Keep fda483* strictly focused on US FDA Form 483 observations, citations, and preventive CAPAs."
 
         val userPrompt = buildString {
             appendLine("Recent conversation context:")
@@ -135,9 +138,11 @@ class OpenRouterService(
             appendLine("\nUser Question: $question")
         }
 
-        val fallbackSource = pdfGrounding.matchedExcerpts.firstOrNull()
+        val fallbackGuidelineSource = pdfGrounding.matchedExcerpts.firstOrNull()
             ?.let { "${it.fileName}, p.${it.pageNumber}" }
             ?: "Regulatory cGMP Guidance"
+        val fallback483Source = relevant483s.firstOrNull()?.let { "Local FDA 483 DB (${it.obsNumber})" }
+            ?: "US FDA 483 Citation Patterns"
 
         val (raw, modelUsed) = callWithAutoSwitch(
             apiKey = apiKey,
@@ -146,24 +151,82 @@ class OpenRouterService(
             cachedModels = cachedModels,
             systemPrompt = systemPrompt,
             userPrompt = userPrompt,
-            maxTokens = 1600
+            maxTokens = 2000
         )
 
+        val providerPrefix = "OpenRouter (${shortModelName(modelUsed)})"
         val json = extractJsonObject(raw)
         val result = if (json != null) {
+            val gAnswer = json.optString("guidelinesAnswer")
+                .ifBlank { json.optString("answer") }
+                .ifBlank { stripThinking(raw) }
+            val gRef = json.optString("guidelinesReference")
+                .ifBlank { json.optString("reference", "21 CFR Part 211 / ICH Q10") }
+            val gExample = json.optString("guidelinesExample")
+                .ifBlank { json.optString("example", "Maintain contemporaneous ALCOA+ audit trails.") }
+            val gSource = "$providerPrefix • ${json.optString("guidelinesSource").ifBlank { json.optString("source", fallbackGuidelineSource) }}"
+
+            val fAnswer = json.optString("fda483Answer").ifBlank {
+                if (relevant483s.isNotEmpty()) {
+                    relevant483s.take(4).joinToString("\n\n") {
+                        "• ${it.obsNumber} (${it.year}, ${it.company}) — ${it.title}\n${it.summary}"
+                    }
+                } else {
+                    "No direct local Form FDA 483 record matched this exact query. Check the Guidelines tab or sync additional 483 PDFs from Drive."
+                }
+            }
+            val fRef = json.optString("fda483Reference").ifBlank {
+                relevant483s.take(3).joinToString("; ") { "${it.obsNumber} [${it.citation}]" }
+                    .ifBlank { "21 CFR Part 211" }
+            }
+            val fExample = json.optString("fda483Example").ifBlank {
+                relevant483s.firstOrNull()?.preventiveControl?.takeIf { it.isNotBlank() }
+                    ?: "Implement QA-approved CAPA with documented effectiveness check."
+            }
+            val fSource = "$providerPrefix • ${json.optString("fda483Source", fallback483Source)}"
+
             ComplianceQaStructuredAnswer(
-                answer = json.optString("answer").ifBlank { stripThinking(raw) },
-                reference = json.optString("reference", "21 CFR Part 211 / ICH Q10"),
-                example = json.optString("example", "Maintain contemporaneous ALCOA+ audit trails."),
-                source = "OpenRouter (${shortModelName(modelUsed)}) • ${json.optString("source", fallbackSource)}"
+                answer = gAnswer,
+                reference = gRef,
+                example = gExample,
+                source = gSource,
+                guidelinesAnswer = gAnswer,
+                guidelinesReference = gRef,
+                guidelinesExample = gExample,
+                guidelinesSource = gSource,
+                fda483Answer = fAnswer,
+                fda483Reference = fRef,
+                fda483Example = fExample,
+                fda483Source = fSource
             )
         } else {
+            val cleanedRaw = stripThinking(raw)
+            val fallback483Body = if (relevant483s.isNotEmpty()) {
+                relevant483s.take(4).joinToString("\n\n") {
+                    "• ${it.obsNumber} (${it.year}, ${it.company}) — ${it.title}\n${it.summary}"
+                }
+            } else {
+                "No direct local Form FDA 483 record matched this query."
+            }
+            val gRef = pdfGrounding.matchedExcerpts.firstOrNull()
+                ?.let { "${it.fileName} p.${it.pageNumber}" } ?: "21 CFR Part 211 / ICH Q10"
+            val gSource = "$providerPrefix • $fallbackGuidelineSource"
+            val fRef = relevant483s.take(3).joinToString("; ") { "${it.obsNumber} [${it.citation}]" }
+                .ifBlank { "21 CFR Part 211" }
+            val fSource = "$providerPrefix • $fallback483Source"
             ComplianceQaStructuredAnswer(
-                answer = stripThinking(raw),
-                reference = pdfGrounding.matchedExcerpts.firstOrNull()
-                    ?.let { "${it.fileName} p.${it.pageNumber}" } ?: "21 CFR Part 211 / ICH Q10",
+                answer = cleanedRaw,
+                reference = gRef,
                 example = "Verify findings against your approved site SOP and regulatory guidance.",
-                source = "OpenRouter (${shortModelName(modelUsed)}) • $fallbackSource"
+                source = gSource,
+                guidelinesAnswer = cleanedRaw,
+                guidelinesReference = gRef,
+                guidelinesExample = "Verify findings against your approved site SOP and regulatory guidance.",
+                guidelinesSource = gSource,
+                fda483Answer = fallback483Body,
+                fda483Reference = fRef,
+                fda483Example = relevant483s.firstOrNull()?.preventiveControl.orEmpty(),
+                fda483Source = fSource
             )
         }
         return OpenRouterOutcome(result, modelUsed)

@@ -20,57 +20,63 @@ object OfflineComplianceEngine {
         pdfGrounding: PdfGroundingContext,
         matched483s: List<Fda483RecordEntity>
     ): ComplianceQaStructuredAnswer {
-        val topExcerpts = pdfGrounding.matchedExcerpts.take(3)
-        val top483 = matched483s.take(2)
+        val topExcerpts = pdfGrounding.matchedExcerpts.take(4)
+        val top483 = matched483s.take(4)
 
-        val answerText = buildString {
+        val guidelinesAnswer = buildString {
             if (topExcerpts.isNotEmpty()) {
-                appendLine("Offline Search — Exact matches from your PDF library:")
-                topExcerpts.forEach { ex ->
-                    appendLine()
-                    appendLine("• ${ex.fileName} (Page ${ex.pageNumber}):")
-                    appendLine(condenseExcerpt(ex.text, question, maxChars = 650))
+                topExcerpts.forEachIndexed { idx, ex ->
+                    if (idx > 0) appendLine()
+                    appendLine("• ${ex.fileName} (Page ${ex.pageNumber})")
+                    appendLine(condenseExcerpt(ex.text, question, maxChars = 700))
                 }
             } else if (pdfGrounding.searchedPdfCount > 0) {
                 appendLine("No exact keyword match found in the ${pdfGrounding.searchedPdfCount} active indexed PDF(s) for \"$question\". Try shorter keywords (e.g., validation, audit trail, OOS, signature, GAMP).")
             } else {
                 appendLine("No PDFs are currently enabled for search. Open My PDFs to import ICH, WHO, EU, Canada, CDSCO, or SOP PDFs.")
             }
-
-            if (top483.isNotEmpty()) {
-                appendLine()
-                appendLine("Related local FDA 483 records:")
-                top483.forEach { rec ->
-                    appendLine("• ${rec.obsNumber} (${rec.year}, ${rec.company}): ${rec.title} — ${rec.summary}")
-                }
-            }
         }.trim()
 
-        val reference = buildString {
-            if (topExcerpts.isNotEmpty()) {
-                append(topExcerpts.joinToString("; ") { "${it.fileName} p.${it.pageNumber}" })
-            }
-            if (top483.isNotEmpty()) {
-                if (isNotEmpty()) append(" | ")
-                append(top483.joinToString("; ") { "${it.obsNumber} [${it.citation}]" })
-            }
-        }.ifBlank { "Offline Local Search — Add or enable PDFs in My PDFs" }
+        val guidelinesRef = topExcerpts.joinToString("; ") { "${it.fileName} p.${it.pageNumber}" }
+            .ifBlank { "Offline PDF Library — Add or enable PDFs in My PDFs" }
+        val guidelinesExample = "Review the cited guideline page(s) in My PDFs and verify procedures against your approved site SOP."
+        val guidelinesSource = if (topExcerpts.isNotEmpty()) {
+            "Offline Index: ${topExcerpts.first().fileName}, p.${topExcerpts.first().pageNumber}"
+        } else {
+            "Offline Guidelines (0 matches)"
+        }
 
-        val example = top483.firstOrNull()?.preventiveControl
+        val fda483Answer = if (top483.isNotEmpty()) {
+            top483.joinToString("\n\n") { rec ->
+                "• ${rec.obsNumber} (${rec.year}, ${rec.company}) — ${rec.title}\n${rec.summary}"
+            }
+        } else {
+            "No matching local FDA 483 record found for \"$question\". Sync your US FDA 483 folder from Drive to add more observations."
+        }
+        val fda483Ref = top483.joinToString("; ") { "${it.obsNumber} [${it.citation}]" }
+            .ifBlank { "Local FDA 483 Database" }
+        val fda483Example = top483.firstOrNull()?.preventiveControl
             ?.takeIf { it.isNotBlank() }
-            ?: "Review the cited guideline page(s) in My PDFs and document verification against your approved site SOP."
-
-        val source = when {
-            topExcerpts.isNotEmpty() -> "Offline Index: ${topExcerpts.first().fileName}, p.${topExcerpts.first().pageNumber}"
-            top483.isNotEmpty() -> "Offline FDA 483 DB (${top483.first().obsNumber})"
-            else -> "Offline Search (0 matches)"
+            ?: "Initiate root-cause investigation and document CAPA effectiveness verification."
+        val fda483Source = if (top483.isNotEmpty()) {
+            "Offline FDA 483 DB (${top483.size} match${if (top483.size == 1) "" else "es"})"
+        } else {
+            "Offline FDA 483 DB (0 matches)"
         }
 
         return ComplianceQaStructuredAnswer(
-            answer = answerText,
-            reference = reference,
-            example = example,
-            source = source
+            answer = guidelinesAnswer,
+            reference = guidelinesRef,
+            example = guidelinesExample,
+            source = guidelinesSource,
+            guidelinesAnswer = guidelinesAnswer,
+            guidelinesReference = guidelinesRef,
+            guidelinesExample = guidelinesExample,
+            guidelinesSource = guidelinesSource,
+            fda483Answer = fda483Answer,
+            fda483Reference = fda483Ref,
+            fda483Example = fda483Example,
+            fda483Source = fda483Source
         )
     }
 

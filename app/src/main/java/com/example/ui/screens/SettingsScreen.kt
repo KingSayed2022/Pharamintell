@@ -92,6 +92,7 @@ fun SettingsScreen(
     onToggleWarningWeekly: (Boolean) -> Unit,
     onToggleWarningPharmaOnly: (Boolean) -> Unit,
     onSyncWarningLettersNow: () -> Unit,
+    onImportWarningLetterUrl: (String) -> Unit,
     onOpenBankSheet: () -> Unit,
     onSignInClick: () -> Unit,
     onSignOutClick: () -> Unit,
@@ -103,6 +104,7 @@ fun SettingsScreen(
     var apiKeyDraft by remember { mutableStateOf("") }
     var revealKey by remember { mutableStateOf(false) }
     var driveFolderDraft by remember(driveSyncState.rootFolderId) { mutableStateOf(driveSyncState.rootFolderId) }
+    var warningUrlDraft by remember { mutableStateOf("") }
     Box(
         modifier = modifier.fillMaxSize(),
         contentAlignment = Alignment.TopCenter
@@ -539,7 +541,12 @@ fun SettingsScreen(
                                             fontWeight = FontWeight.Bold
                                         )
                                         Text(
-                                            text = "${driveSyncState.linkedBankSheetName} • ${driveSyncState.indexedGuidelineCount} guideline(s), ${driveSyncState.parsed483PdfCount} FDA 483 PDF(s)",
+                                            text = buildString {
+                                                append("${driveSyncState.linkedBankSheetName} • ${driveSyncState.indexedGuidelineCount} guideline(s), ${driveSyncState.parsed483PdfCount} FDA 483 PDF(s)")
+                                                driveSyncState.syncedAccountEmail?.let { email ->
+                                                    append("\nAccount: $email")
+                                                }
+                                            },
                                             style = MaterialTheme.typography.labelSmall,
                                             color = MaterialTheme.colorScheme.onSurface
                                         )
@@ -625,30 +632,63 @@ fun SettingsScreen(
                         }
 
                         Text(
-                            text = "Reads fda.gov Warning Letters and appends structured violation rows into the 'FDA Warning Letters' tab of your linked US FDA Bank Google Sheet (${warningLettersState.trackedLetterCount} letter(s) tracked).",
+                            text = "Reads fda.gov Warning Letters and appends all 11 columns directly into the SAME main 483 sheet tab of your linked US FDA Bank Google Sheet (${warningLettersState.trackedLetterCount} letter(s) tracked).",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
 
-                        Button(
-                            onClick = onSyncWarningLettersNow,
-                            enabled = !warningLettersState.isSyncing,
+                        OutlinedTextField(
+                            value = warningUrlDraft,
+                            onValueChange = { warningUrlDraft = it },
+                            label = { Text("Single FDA Warning Letter Link (optional)") },
+                            placeholder = { Text("https://www.fda.gov/.../warning-letters/...") },
+                            singleLine = true,
                             shape = RoundedCornerShape(14.dp),
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .height(48.dp)
-                                .testTag("settings_warning_letters_sync_now_button")
+                                .testTag("settings_warning_url_input")
+                        )
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            if (warningLettersState.isSyncing) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(16.dp),
-                                    color = MaterialTheme.colorScheme.onPrimary,
-                                    strokeWidth = 2.dp
-                                )
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text("Syncing Warning Letters...")
-                            } else {
-                                Text("Sync Warning Letters Now")
+                            Button(
+                                onClick = onSyncWarningLettersNow,
+                                enabled = !warningLettersState.isSyncing,
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(48.dp)
+                                    .testTag("settings_warning_letters_sync_now_button")
+                            ) {
+                                if (warningLettersState.isSyncing) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(16.dp),
+                                        color = MaterialTheme.colorScheme.onPrimary,
+                                        strokeWidth = 2.dp
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Syncing...")
+                                } else {
+                                    Text("Sync Weekly Now")
+                                }
+                            }
+                            if (warningUrlDraft.isNotBlank()) {
+                                OutlinedButton(
+                                    onClick = {
+                                        val url = warningUrlDraft.trim()
+                                        warningUrlDraft = ""
+                                        onImportWarningLetterUrl(url)
+                                    },
+                                    enabled = !warningLettersState.isSyncing,
+                                    shape = RoundedCornerShape(14.dp),
+                                    modifier = Modifier
+                                        .height(48.dp)
+                                        .testTag("settings_warning_url_import_button")
+                                ) {
+                                    Text("Import Link")
+                                }
                             }
                         }
 

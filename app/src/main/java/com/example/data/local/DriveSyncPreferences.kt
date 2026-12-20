@@ -33,6 +33,7 @@ data class DriveSyncState(
     val indexedGuidelineCount: Int = 0,
     val parsed483PdfCount: Int = 0,
     val discoveredGuidelineSheetCount: Int = 0,
+    val syncedAccountEmail: String? = null,
     val lastError: String? = null
 )
 
@@ -79,6 +80,17 @@ class DriveSyncPreferences(context: Context) {
 
     fun getLastSyncTimeMillis(): Long = prefs.getLong(KEY_LAST_SYNC_MILLIS, 0L)
 
+    fun getSyncedAccountEmail(): String? =
+        prefs.getString(KEY_SYNCED_ACCOUNT_EMAIL, null)?.takeIf { it.isNotBlank() }
+
+    fun saveSyncedAccountEmail(email: String?) {
+        val clean = email?.trim().orEmpty()
+        prefs.edit().apply {
+            if (clean.isEmpty()) remove(KEY_SYNCED_ACCOUNT_EMAIL)
+            else putString(KEY_SYNCED_ACCOUNT_EMAIL, clean)
+        }.apply()
+    }
+
     fun saveSyncSnapshot(
         label: String,
         timestampMillis: Long,
@@ -119,6 +131,7 @@ class DriveSyncPreferences(context: Context) {
         indexedGuidelineCount = prefs.getInt(KEY_GUIDELINE_COUNT, 0),
         parsed483PdfCount = prefs.getInt(KEY_PARSED_483_COUNT, 0),
         discoveredGuidelineSheetCount = prefs.getInt(KEY_GUIDELINE_SHEET_COUNT, 0),
+        syncedAccountEmail = getSyncedAccountEmail(),
         lastError = prefs.getString(KEY_LAST_ERROR, null)?.takeIf { it.isNotBlank() }
     )
 
@@ -288,5 +301,6 @@ class DriveSyncPreferences(context: Context) {
         private const val KEY_WL_LAST_LABEL = "wl_last_label"
         private const val KEY_WL_LAST_ERROR = "wl_last_error"
         private const val KEY_WL_TRACKED_URLS = "wl_tracked_urls"
+        private const val KEY_SYNCED_ACCOUNT_EMAIL = "synced_account_email"
     }
 }

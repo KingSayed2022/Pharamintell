@@ -83,7 +83,16 @@ class GmPilotViewModel(
                 questionOrText = "Data integrity is the assurance that data is accurate, complete, consistent, and reliable throughout its lifecycle.",
                 reference = "FDA, Data Integrity (Q&A), 2018, Q3, p.12",
                 example = "Keep immutable electronic audit trails for all changes in analytical or batch records.",
-                source = "FDA Guidance Page 12"
+                source = "FDA Guidance Page 12",
+                userQuery = "data integrity",
+                guidelinesAnswer = "Data integrity is the assurance that data is accurate, complete, consistent, and reliable throughout its lifecycle.\n\nUse the Guidelines and 483 buttons above to switch cleanly between regulatory guidance and Form FDA 483 inspection observations.",
+                guidelinesReference = "FDA, Data Integrity (Q&A), 2018, Q3, p.12 • 21 CFR 211.68 / Part 11",
+                guidelinesExample = "Keep immutable electronic audit trails for all changes in analytical or batch records.",
+                guidelinesSource = "FDA Guidance Page 12",
+                fda483Answer = "FDA investigators frequently cite missing audit trail reviews, shared user logins, and unapproved deletion or re-integration of chromatographic raw data.\n\nAsk any topic below to view matching FDA 483 observations here.",
+                fda483Reference = "21 CFR 211.68(b) / 21 CFR 211.194(a)",
+                fda483Example = "Enable unique credentials, lock system clocks, and require QA audit-trail review before batch release.",
+                fda483Source = "US FDA 483 Common Patterns"
             )
         )
     )
@@ -301,7 +310,16 @@ class GmPilotViewModel(
                     questionOrText = structured.answer,
                     reference = structured.reference,
                     example = structured.example,
-                    source = structured.source
+                    source = structured.source,
+                    userQuery = clean,
+                    guidelinesAnswer = structured.guidelinesAnswer.ifBlank { structured.answer },
+                    guidelinesReference = structured.guidelinesReference.ifBlank { structured.reference },
+                    guidelinesExample = structured.guidelinesExample.ifBlank { structured.example },
+                    guidelinesSource = structured.guidelinesSource.ifBlank { structured.source },
+                    fda483Answer = structured.fda483Answer,
+                    fda483Reference = structured.fda483Reference,
+                    fda483Example = structured.fda483Example,
+                    fda483Source = structured.fda483Source
                 )
                 _qaMessages.value = _qaMessages.value + aiMsg
 
@@ -493,8 +511,10 @@ class GmPilotViewModel(
     }
 
     fun openGoogleSheetsApp() {
-        val targetUrl = _driveSyncState.value.linkedBankSheetUrl
-        runCatching { exporter.openGoogleSheetsWebOrApp(targetUrl) }
+        val state = _driveSyncState.value
+        val targetUrl = state.linkedBankSheetUrl
+        val syncedEmail = state.syncedAccountEmail
+        runCatching { exporter.openGoogleSheetsWebOrApp(targetUrl, syncedEmail) }
             .onFailure { _statusMessage.value = "Install Google Sheets or a browser to open Sheets." }
     }
 
@@ -613,11 +633,12 @@ class GmPilotViewModel(
                     _warningLettersState.value = summary.updatedState
                     onScheduleWarningWorker(summary.updatedState.weeklyEnabled && _driveSyncState.value.isConnected)
                     if (!silent || summary.rowsAppended > 0) {
+                        val tabName = summary.targetTabTitle.ifBlank { "main 483 tab" }
                         _statusMessage.value = summary.warningMessage
                             ?: if (summary.newLettersProcessed == 0) {
                                 "FDA Warning Letters are up to date (checked ${summary.lettersChecked})."
                             } else {
-                                "Warning Letters synced: +${summary.newLettersProcessed} letter(s), +${summary.rowsAppended} row(s) added to '${FdaWarningLettersService.TAB_TITLE}'."
+                                "Warning Letters synced: +${summary.newLettersProcessed} letter(s), +${summary.rowsAppended} row(s) added to '$tabName'."
                             }
                     }
                 },
@@ -629,6 +650,40 @@ class GmPilotViewModel(
                     if (!silent) {
                         _statusMessage.value = AppErrorLogger.formatUserError(error, "FDA Warning Letters sync failed.")
                     }
+                }
+            )
+        }
+    }
+
+    fun runSingleWarningLetterUrlWithToken(accessToken: String, rawUrl: String) {
+        if (_warningLettersState.value.isSyncing) return
+        val cleanUrl = rawUrl.trim()
+        if (!cleanUrl.startsWith("https://www.fda.gov/", ignoreCase = true)) {
+            _statusMessage.value = "Paste an official https://www.fda.gov/... Warning Letter link."
+            return
+        }
+        viewModelScope.launch {
+            _warningLettersState.value = _warningLettersState.value.copy(
+                isSyncing = true,
+                progressText = "Reading pasted FDA Warning Letter URL...",
+                lastError = null
+            )
+            val result = warningLettersService.syncSingleWarningLetterUrl(accessToken, cleanUrl) { step ->
+                _warningLettersState.value = _warningLettersState.value.copy(progressText = step)
+            }
+            result.fold(
+                onSuccess = { summary ->
+                    _warningLettersState.value = summary.updatedState
+                    val tabName = summary.targetTabTitle.ifBlank { "main 483 tab" }
+                    _statusMessage.value = summary.warningMessage
+                        ?: "Imported +${summary.rowsAppended} row(s) into '$tabName' (${summary.engineLabel})."
+                },
+                onFailure = { error ->
+                    if (error is GoogleApiHttpException && error.code == 401) {
+                        onClearDriveToken(accessToken)
+                    }
+                    _warningLettersState.value = drivePrefs.loadWarningLettersState()
+                    _statusMessage.value = AppErrorLogger.formatUserError(error, "Could not import Warning Letter URL.")
                 }
             )
         }

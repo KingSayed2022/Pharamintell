@@ -56,6 +56,10 @@ class DriveAutoSyncCoordinator(
     ): Result<DriveSyncSummary> {
         return try {
             val rootFolderId = drivePrefs.getRootFolderId()
+            onProgress("Checking synced Google account...")
+            runCatching { driveService.getAccountEmail(accessToken) }
+                .getOrNull()
+                ?.let { drivePrefs.saveSyncedAccountEmail(it) }
             onProgress("Scanning Google Drive folders...")
 
             val guidelinePdfs = mutableListOf<DriveItem>()
@@ -210,30 +214,53 @@ class DriveAutoSyncCoordinator(
             if (chosenBankSheet != null) {
                 sheetUrl = "https://docs.google.com/spreadsheets/d/${chosenBankSheet.id}/edit"
                 onProgress("Updating Google Sheet: ${chosenBankSheet.name}...")
-                val tabTitle = driveService.getFirstSheetTitle(accessToken, chosenBankSheet.id)
-                val existingRows = driveService.readSheetRows(accessToken, chosenBankSheet.id, tabTitle, "A:Z")
-                val headerMissing = existingRows.isEmpty() || existingRows.first().all { it.isBlank() }
+                val (sheetId, tabTitle) = driveService.getFirstSheetInfo(accessToken, chosenBankSheet.id)
+                val initialRows = driveService.readSheetRows(accessToken, chosenBankSheet.id, tabTitle, "A:Z")
+                val detectedHeaderIdx = detectHeaderRowIndex(initialRows)
+                val headerMissing = detectedHeaderIdx < 0
+                val headerRowIndex = if (headerMissing) 0 else detectedHeaderIdx
                 val activeHeaders = if (headerMissing) {
                     driveService.ensureHeaders(accessToken, chosenBankSheet.id, tabTitle, sheetHeaders)
                     sheetHeaders
                 } else {
-                    existingRows.first().map { it.trim() }
+                    initialRows[headerRowIndex].map { it.trim() }
                 }
 
-                val obsColIndex = findHeaderIndex(activeHeaders) { h ->
-                    ("obs" in h && ("#" in h || "num" in h || "id" in h || "no" in h)) || h == "id"
-                }.takeIf { it >= 0 } ?: 0
+                val obsColIndex = findHeaderIndex(activeHeaders) { h -> isObsNumberHeader(h) }.takeIf { it >= 0 } ?: 0
+                val auditorIdx = findHeaderIndex(activeHeaders) { h -> "auditor" in h || "investigator" in h || "inspector" in h }
                 val yearIdx = findHeaderIndex(activeHeaders) { h -> "year" in h }
-                val datesIdx = findHeaderIndex(activeHeaders) { h -> ("inspection" in h && "date" in h) || "date(s)" in h || h == "dates" || h == "date" }
-                val companyIdx = findHeaderIndex(activeHeaders) { h -> "firm" in h || "company" in h || "site" in h || "facility" in h || "establishment" in h }
+                val datesIdx = findHeaderIndex(activeHeaders) { h -> isInspectionDatesHeader(h) }
+                val companyIdx = findHeaderIndex(activeHeaders) { h -> isFirmHeader(h) }
                 val feiIdx = findHeaderIndex(activeHeaders) { h -> "fei" in h }
-                val categoryIdx = findHeaderIndex(activeHeaders) { h -> "category" in h || "system" in h || "area" in h || "domain" in h }
-                val titleIdx = findHeaderIndex(activeHeaders) { h -> "title" in h || ("observation" in h && "#" !in h && "num" !in h) }
-                val citationIdx = findHeaderIndex(activeHeaders) { h -> h == "cfr" || h == "citation" || "regulation" in h }
-                val summaryIdx = findHeaderIndex(activeHeaders) { h -> "summary" in h || "finding" in h || "description" in h || "detail" in h }
-                val refsIdx = findHeaderIndex(activeHeaders) { h -> "reference" in h || "protocol" in h || "sop" in h || "equip" in h }
+                val categoryIdx = findHeaderIndex(activeHeaders) { h -> isCategoryHeader(h) }
+                val titleIdx = findHeaderIndex(activeHeaders) { h -> isCitationTitleHeader(h) }
+                val citationIdx = findHeaderIndex(activeHeaders) { h -> isCfrHeader(h) }
+                val summaryIdx = findHeaderIndex(activeHeaders) { h -> isSummaryHeader(h) }
+                val refsIdx = findHeaderIndex(activeHeaders) { h -> isKeyRefHeader(h) }
 
-                val dataRows = existingRows.drop(if (headerMissing) 0 else 1)
+                val rawDataStartIndex = if (headerMissing) 1 else headerRowIndex + 1
+                // Clean up malformed rows previously written by older misaligned parser versions
+                // (leaving every manually entered row untouched).
+                val badRowSheetIndices = mutableListOf<Int>()
+                if (!headerMissing) {
+                    for (r in rawDataStartIndex until initialRows.size) {
+                        val row = initialRows[r]
+                        if (isMisalignedLegacyAppRow(row, obsColIndex, auditorIdx, titleIdx, yearIdx, companyIdx)) {
+                            badRowSheetIndices.add(r)
+                        }
+                    }
+                }
+                if (badRowSheetIndices.isNotEmpty()) {
+                    onProgress("Re-aligning ${badRowSheetIndices.size} older 483 row(s) to column headings...")
+                    driveService.deleteRowsByIndices(accessToken, chosenBankSheet.id, sheetId, badRowSheetIndices)
+                }
+
+                val existingRows = if (badRowSheetIndices.isNotEmpty()) {
+                    driveService.readSheetRows(accessToken, chosenBankSheet.id, tabTitle, "A:Z")
+                } else {
+                    initialRows
+                }
+                val dataRows = existingRows.drop(if (headerMissing) 1 else headerRowIndex + 1)
 
                 // Composite deduplication key so two different companies can both have Observation # 1, 2, 3.
                 val existingCompositeKeys = dataRows.mapNotNull { row ->
@@ -246,7 +273,7 @@ class DriveAutoSyncCoordinator(
                     compositeKey(feiVal.ifBlank { firmVal }, dateVal.ifBlank { yearVal }, obsVal)
                 }.toSet()
 
-                val rowsToAppend = candidateObservations
+                val rowsToWrite = candidateObservations
                     .distinctBy { compositeKey(it.feiNumber.ifBlank { it.record.company }, it.inspectionDates.ifBlank { it.record.year.toString() }, it.obsSeqNumber) }
                     .filter { obs ->
                         val key = compositeKey(
@@ -258,15 +285,20 @@ class DriveAutoSyncCoordinator(
                     }
                     .map { obs -> mapObservationToRow(activeHeaders, obs) }
 
-                if (rowsToAppend.isNotEmpty()) {
-                    driveService.appendRows(
+                if (rowsToWrite.isNotEmpty()) {
+                    val lastNonEmptyRowOneBased = maxOf(
+                        headerRowIndex + 1,
+                        existingRows.indexOfLast { row -> row.any { it.isNotBlank() } } + 1
+                    )
+                    driveService.writeRowsAt(
                         accessToken = accessToken,
                         spreadsheetId = chosenBankSheet.id,
                         sheetTitle = tabTitle,
-                        rows = rowsToAppend,
+                        startRowOneBased = lastNonEmptyRowOneBased + 1,
+                        rows = rowsToWrite,
                         columnCount = activeHeaders.size
                     )
-                    appendedSheetRows = rowsToAppend.size
+                    appendedSheetRows = rowsToWrite.size
                 }
 
                 // Mark PDFs as pushed with parser version ONLY after Sheet append succeeded.
@@ -516,48 +548,115 @@ class DriveAutoSyncCoordinator(
             .replace(Regex("\\s+"), " ")
             .trim()
 
+    private fun detectHeaderRowIndex(rows: List<List<String>>): Int {
+        var bestIdx = -1
+        var bestScore = 0
+        val scanLimit = minOf(rows.size, 5)
+        for (i in 0 until scanLimit) {
+            val score = rows[i].count { cell ->
+                val h = normalizeHeader(cell)
+                h.isNotEmpty() && (
+                    isObsNumberHeader(h) ||
+                        "auditor" in h ||
+                        "investigator" in h ||
+                        isCitationTitleHeader(h) ||
+                        h == "year" ||
+                        isInspectionDatesHeader(h) ||
+                        isFirmHeader(h) ||
+                        "fei" in h ||
+                        isKeyRefHeader(h) ||
+                        isSummaryHeader(h) ||
+                        isCategoryHeader(h) ||
+                        "status" in h
+                    )
+            }
+            if (score > bestScore) {
+                bestScore = score
+                bestIdx = i
+            }
+        }
+        return if (bestScore >= 2) bestIdx else -1
+    }
+
+    private fun isMisalignedLegacyAppRow(
+        row: List<String>,
+        obsIdx: Int,
+        auditorIdx: Int,
+        titleIdx: Int,
+        yearIdx: Int,
+        companyIdx: Int
+    ): Boolean {
+        val obsVal = row.getOrNull(obsIdx)?.trim().orEmpty()
+        val isLegacyId = LEGACY_OBS_ID_REGEX.matches(obsVal)
+        val auditorVal = if (auditorIdx >= 0) row.getOrNull(auditorIdx)?.trim().orEmpty() else ""
+        val titleVal = if (titleIdx >= 0) row.getOrNull(titleIdx)?.trim().orEmpty() else ""
+        val yearVal = if (yearIdx >= 0) row.getOrNull(yearIdx)?.trim().orEmpty() else ""
+        val firmVal = if (companyIdx >= 0) row.getOrNull(companyIdx)?.trim().orEmpty() else ""
+        val badAuditorYear = FOUR_DIGIT_YEAR_ONLY.matches(auditorVal)
+        val badYearText = yearVal.isNotBlank() && yearVal.toIntOrNull() == null
+        val badFirmCfr = firmVal.contains("21 cfr", ignoreCase = true)
+        val badBoilerplateTitle = titleVal.contains("DURING AN INSPECTION OF YOUR FIRM", ignoreCase = true)
+        return isLegacyId && (badAuditorYear || badYearText || badFirmCfr || badBoilerplateTitle)
+    }
+
+    private fun isObsNumberHeader(h: String): Boolean =
+        ("obs" in h && ("#" in h || OBS_NUM_WORD_REGEX.containsMatchIn(h))) ||
+            h == "id" || h == "record id" || h == "sr no" || h == "s no"
+
+    private fun isInspectionDatesHeader(h: String): Boolean =
+        ("inspection" in h && "date" in h) || "date(s)" in h || h == "dates" || h == "date"
+
+    private fun isFirmHeader(h: String): Boolean =
+        "firm" in h || "company" in h || "site" in h || "facility" in h || "manufacturer" in h || "establishment" in h
+
+    private fun isKeyRefHeader(h: String): Boolean =
+        "reference" in h || "protocol" in h || "sop" in h || "equip" in h
+
+    private fun isCategoryHeader(h: String): Boolean =
+        "category" in h || "subsystem" in h || "system" in h || "domain" in h || "area" in h || h == "type"
+
+    private fun isCitationTitleHeader(h: String): Boolean =
+        ("citation" in h && ("title" in h || "observation" in h)) ||
+            ("observation" in h && "#" !in h && !OBS_NUM_WORD_REGEX.containsMatchIn(h)) ||
+            h == "title" || "heading" in h
+
+    private fun isCfrHeader(h: String): Boolean =
+        h == "cfr" || h == "citation" || "regulation" in h || "clause" in h
+
+    private fun isSummaryHeader(h: String): Boolean =
+        "summary" in h || "finding" in h || "description" in h || "detail" in h || "excerpt" in h
+
     private fun mapObservationToRow(headers: List<String>, obs: Parsed483Observation): List<String> {
         val rec = obs.record
         return headers.map { rawHeader ->
             val h = normalizeHeader(rawHeader)
             when {
                 h.isEmpty() -> ""
-                ("obs" in h && ("#" in h || "num" in h || "id" in h || "no" in h)) || h == "id" || h == "record id" ->
-                    obs.obsSeqNumber
-                "auditor" in h || "investigator" in h || "inspector" in h ->
-                    obs.auditorNames
-                ("inspection" in h && "date" in h) || "date(s)" in h || h == "dates" || h == "date" ->
-                    obs.inspectionDates
-                h == "year" || "year" in h ->
-                    rec.year.toString()
-                "firm" in h || "company" in h || "site" in h || "facility" in h || "manufacturer" in h || "establishment" in h ->
-                    rec.company
-                "fei" in h ->
-                    obs.feiNumber
-                "reference" in h || "protocol" in h || "sop" in h || "equip" in h ->
-                    obs.keyReferences
-                "location" in h || "city" in h || "country" in h || "address" in h || "state" in h ->
-                    obs.location
-                "category" in h || "subsystem" in h || "system" in h || "domain" in h || "area" in h || h == "type" ->
-                    rec.category
-                ("citation" in h && ("title" in h || "observation" in h)) || h == "title" || "heading" in h ->
-                    obs.citationTitle
-                h == "cfr" || h == "citation" || "regulation" in h || "clause" in h ->
-                    rec.citation
-                "summary" in h || "finding" in h || "description" in h || "detail" in h || "excerpt" in h ->
-                    rec.summary
-                "status" in h ->
-                    obs.status
+                isObsNumberHeader(h) -> obs.obsSeqNumber
+                "auditor" in h || "investigator" in h || "inspector" in h -> obs.auditorNames
+                isCitationTitleHeader(h) -> obs.citationTitle
+                h == "year" || "year" in h -> rec.year.toString()
+                isInspectionDatesHeader(h) -> obs.inspectionDates
+                isFirmHeader(h) -> rec.company
+                "fei" in h -> obs.feiNumber
+                isKeyRefHeader(h) -> obs.keyReferences
+                "location" in h || "city" in h || "country" in h || "address" in h || "state" in h -> obs.location
+                isSummaryHeader(h) -> rec.summary
+                isCategoryHeader(h) -> rec.category
+                isCfrHeader(h) -> rec.citation
+                "status" in h -> obs.status
                 "preventive" in h || "capa" in h || "remediation" in h || "mitigation" in h || "control" in h || "recommendation" in h || "action" in h ->
                     rec.preventiveControl
-                "source" in h || "pdf" in h || "file" in h || "document" in h ->
-                    obs.sourceFileName
+                "source" in h || "pdf" in h || "file" in h || "document" in h -> obs.sourceFileName
                 else -> ""
             }
         }
     }
 
     private companion object {
-        const val PARSER_VERSION = "v3"
+        const val PARSER_VERSION = "v4"
+        val OBS_NUM_WORD_REGEX = Regex("\\b(num|number|no|id)\\b")
+        val LEGACY_OBS_ID_REGEX = Regex("^483-[A-Fa-f0-9]{4,8}-\\d{1,3}$")
+        val FOUR_DIGIT_YEAR_ONLY = Regex("^(19|20)\\d{2}$")
     }
 }
