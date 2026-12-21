@@ -22,6 +22,6 @@ dependencyResolutionManagement {
   }
 }
 
-rootProject.name = "PharmaGuard AI"
+rootProject.name = "PharmaQlines"
 
 include(":app")

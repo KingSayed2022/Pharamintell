@@ -1,6 +1,6 @@
 {
-  "name": "PharmaGuard AI",
-  "description": "AI-powered medication safety, drug interaction intelligence, and packaging verification companion.",
+  "name": "PharmaQlines",
+  "description": "Pharmaceutical Annual Product Quality Review (APQR) workbench with multi-stage KSM-to-API tracking, Cpk/Ppk analytics, QMS & stability charts, Excel template import/export, and PDF report generation.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }
