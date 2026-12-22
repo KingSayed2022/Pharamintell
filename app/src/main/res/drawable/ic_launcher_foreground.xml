@@ -3,6 +3,6 @@
     <item
         android:width="66dp"
         android:height="66dp"
-        android:drawable="@drawable/pharmaqlines_icon_fg_1797833018478"
+        android:drawable="@drawable/ic_launcher_fg_1797572182976"
         android:gravity="center" />
 </layer-list>

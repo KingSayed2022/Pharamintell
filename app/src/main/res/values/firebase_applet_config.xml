@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8" standalone="no"?>
+<resources>
+    <string name="firestore_database_id" translatable="false">ai-studio-android-pharmagu-f2d3ab14-a1ab-436d-bcdd-14e973bf604f</string>
+    <string name="recaptcha_site_key" translatable="false">6Lf1iEouAAAAAJ01RIFC1zDOu_XQ1Ymnr8Kju5mY</string>
+</resources>

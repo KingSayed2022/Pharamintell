@@ -1,5 +1,10 @@
 <resources>
-    <string name="app_name">PharmaQlines</string>
-    <string name="brand_subtitle">Annual Product Quality Review (APQR)</string>
-    <string name="disclaimer_regulatory">APQR evaluation support tool aligned with ICH Q7 Section 2.5 &amp; 21 CFR 211.180(e). Always verify final decisions against approved site quality systems.</string>
+    <string name="app_name">PharmaGuard AI</string>
+    <string name="brand_title">GMPilot</string>
+    <string name="brand_subtitle">Your Pharma Compliance Assistant</string>
+    <string name="sign_in_with_google">Sign in with Google</string>
+    <string name="sign_out">Sign out</string>
+    <string name="ready_to_help">Ready to Help!</string>
+    <string name="developed_by_caption">Developed by SD. M Subhani - A Senior Pharmaceutical Professional</string>
+    <string name="disclaimer_regulatory">Regulatory guidance support tool. Always verify final cGMP, SOP, and CAPA decisions against approved quality systems.</string>
 </resources>
