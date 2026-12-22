@@ -359,6 +359,10 @@ class DriveAutoSyncCoordinator(
                 if (fda483Pdfs.isEmpty()) {
                     add("No PDFs found in a US FDA 483 folder inside the linked Drive root folder.")
                 }
+                val fallbackPdfCount = (newlyParsed483Pdfs - aiExtractedPdfCount).coerceAtLeast(0)
+                if (fallbackPdfCount > 0) {
+                    add("AI extraction failed for $fallbackPdfCount 483 PDF(s) — used basic on-device fallback ($lastEngineLabel). Check OpenRouter key/Error Log.")
+                }
                 if (scanned483Count > 0) {
                     add("$scanned483Count 483 PDF(s) had no readable text even after OCR.")
                 }

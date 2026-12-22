@@ -209,6 +209,7 @@ class FdaWarningLettersService(
         val processedUrls = mutableListOf<String>()
         var fetchFailures = 0
         var lastEngineLabel = "On-device"
+        var aiExtractedLetterCount = 0
 
         for ((idx, letter) in letters.withIndex()) {
             onProgress("Reading letter ${idx + 1}/${letters.size}: ${letter.firmName.take(26)}...")
@@ -231,6 +232,7 @@ class FdaWarningLettersService(
             onProgress("Extracting violations (${idx + 1}/${letters.size}): ${enrichedLetter.firmName.take(22)}...")
             val (obsList, engineUsed) = extractObservationsSmart(enrichedLetter, pageData)
             lastEngineLabel = engineUsed
+            if (engineUsed.startsWith("AI")) aiExtractedLetterCount++
 
             if (obsList.isNotEmpty()) {
                 parsedObservations.addAll(obsList)
@@ -323,6 +325,7 @@ class FdaWarningLettersService(
                 "Could not download $fetchFailures warning letter page(s) from FDA.gov."
             fetchFailures > 0 ->
                 "Added $rowsAppended row(s) to '$mainTabTitle'; $fetchFailures page(s) failed."
+            processedUrls.size > aiExtractedLetterCount -> "AI extraction failed for ${processedUrls.size - aiExtractedLetterCount} warning letter(s) — used on-device fallback ($lastEngineLabel)."
             else -> null
         }
         val label = "Synced $stamp • +${processedUrls.size} letter(s), +$rowsAppended row(s) → $mainTabTitle ($lastEngineLabel)"

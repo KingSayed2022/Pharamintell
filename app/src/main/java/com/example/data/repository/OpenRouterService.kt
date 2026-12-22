@@ -25,10 +25,10 @@ import java.util.concurrent.TimeUnit
 
 class OpenRouterService(
     private val client: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(35, TimeUnit.SECONDS)
-        .writeTimeout(20, TimeUnit.SECONDS)
-        .callTimeout(40, TimeUnit.SECONDS)
+        .connectTimeout(20, TimeUnit.SECONDS)
+        .readTimeout(100, TimeUnit.SECONDS)
+        .writeTimeout(30, TimeUnit.SECONDS)
+        .callTimeout(120, TimeUnit.SECONDS)
         .build()
 ) {
 
@@ -151,7 +151,7 @@ class OpenRouterService(
             cachedModels = cachedModels,
             systemPrompt = systemPrompt,
             userPrompt = userPrompt,
-            maxTokens = 2000
+            maxTokens = 4096
         )
 
         val providerPrefix = "OpenRouter (${shortModelName(modelUsed)})"
@@ -271,7 +271,7 @@ class OpenRouterService(
             cachedModels = cachedModels,
             systemPrompt = systemPrompt,
             userPrompt = userPrompt,
-            maxTokens = 1800
+            maxTokens = 3600
         )
 
         val json = extractJsonObject(raw)
@@ -354,7 +354,7 @@ class OpenRouterService(
             cachedModels = cachedModels,
             systemPrompt = systemPrompt,
             userPrompt = userPrompt,
-            maxTokens = 2200
+            maxTokens = 4096
         )
 
         val json = extractJsonObject(raw)
@@ -406,7 +406,7 @@ class OpenRouterService(
         sourceFileName: String,
         driveFileId: String
     ): OpenRouterOutcome<List<Parsed483Observation>> {
-        val userPrompt = Fda483PdfParser.buildAiUserPrompt(rawText, sourceFileName)
+        val userPrompt = Fda483PdfParser.buildAiUserPrompt(rawText, sourceFileName) + "\n\nSTRICT RULES: Return ONLY valid JSON with key \"observations\" (no markdown/prose). Exclude boilerplate like \"they are inspectional observations\", \"EMPLOYEE(S) SIGNATURE\", and \"SIGNATURE DATE ISSUED\". Keep auditorNames strictly to investigator names."
         val (raw, modelUsed) = callWithAutoSwitch(
             apiKey = apiKey,
             preferredModelId = preferredModelId,
@@ -414,10 +414,9 @@ class OpenRouterService(
             cachedModels = cachedModels,
             systemPrompt = Fda483PdfParser.AI_EXTRACTION_SYSTEM_PROMPT,
             userPrompt = userPrompt,
-            maxTokens = 3200
+            maxTokens = 8192
         )
-        val json = extractJsonObject(raw)
-        val arr = json?.optJSONArray("observations")
+        val arr = extractObservationsArray(raw)
         val parsed = if (arr != null) {
             Fda483PdfParser.parseFromAiJsonArray(arr, sourceFileName, driveFileId)
         } else {
@@ -434,7 +433,7 @@ class OpenRouterService(
         letter: WarningLetterIndexItem,
         rawText: String
     ): OpenRouterOutcome<List<ParsedWarningLetterObservation>> {
-        val userPrompt = FdaWarningLettersService.buildAiUserPrompt(letter, rawText)
+        val userPrompt = FdaWarningLettersService.buildAiUserPrompt(letter, rawText) + "\n\nSTRICT RULES: Return ONLY valid JSON with key \"observations\" (no markdown/prose). Exclude webpage headers like \"Delivery Method\" or \"Recipient\". Extract true 7-10 digit FEI number and legal firm name."
         val (raw, modelUsed) = callWithAutoSwitch(
             apiKey = apiKey,
             preferredModelId = preferredModelId,
@@ -442,10 +441,9 @@ class OpenRouterService(
             cachedModels = cachedModels,
             systemPrompt = FdaWarningLettersService.AI_SYSTEM_PROMPT,
             userPrompt = userPrompt,
-            maxTokens = 3000
+            maxTokens = 8192
         )
-        val json = extractJsonObject(raw)
-        val arr = json?.optJSONArray("observations")
+        val arr = extractObservationsArray(raw)
         val parsed = if (arr != null) {
             FdaWarningLettersService.parseFromAiJsonArray(arr, letter)
         } else {
@@ -512,7 +510,7 @@ class OpenRouterService(
         val payload = JSONObject()
             .put("model", modelId)
             .put("messages", messages)
-            .put("temperature", 0.2)
+            .put("temperature", 0.0)
             .put("max_tokens", maxTokens)
             .toString()
 
@@ -605,6 +603,26 @@ class OpenRouterService(
         val end = cleaned.lastIndexOf('}')
         if (start < 0 || end <= start) return null
         return runCatching { JSONObject(cleaned.substring(start, end + 1)) }.getOrNull()
+    }
+
+    private fun extractObservationsArray(raw: String): JSONArray? {
+        val cleaned = stripThinking(raw)
+        extractJsonObject(cleaned)?.optJSONArray("observations")?.takeIf { it.length() > 0 }?.let { return it }
+        val marker = cleaned.indexOf("\"observations\"")
+        val from = if (marker >= 0) cleaned.indexOf('[', marker) else cleaned.indexOf('[')
+        if (from < 0) return null
+        val out = JSONArray()
+        var inStr = false; var esc = false; var depth = 0; var start = -1
+        for (i in from until cleaned.length) {
+            val c = cleaned[i]
+            if (inStr) { if (esc) esc = false else if (c == '\\') esc = true else if (c == '"') inStr = false; continue }
+            when (c) {
+                '"' -> inStr = true
+                '{' -> { if (depth == 0) start = i; depth++ }
+                '}' -> if (depth > 0) { depth--; if (depth == 0 && start >= 0) { runCatching { JSONObject(cleaned.substring(start, i + 1)) }.getOrNull()?.let { out.put(it) }; start = -1 } }
+            }
+        }
+        return out.takeIf { it.length() > 0 }
     }
 
     private fun shortModelName(modelId: String): String =
